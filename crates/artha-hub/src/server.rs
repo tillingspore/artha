@@ -1,0 +1,1785 @@
+use crate::state::AppState;
+use artha_common::{AgentMessage, AlertSeverity, IpScope, ProcessCategory};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::json;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tower_http::cors::{AllowOrigin, CorsLayer};
+use tower_http::services::{ServeDir, ServeFile};
+use tracing::{info, warn};
+
+#[derive(Deserialize)]
+struct TokenQuery {
+    token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ConnectionQuery {
+    device_id: Option<String>,
+    category: Option<String>,
+    search: Option<String>,
+    only_external: Option<bool>,
+    token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AlertQuery {
+    device_id: Option<String>,
+    severity: Option<String>,
+    unacked_only: Option<bool>,
+    token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct HistoryQuery {
+    device_id: Option<String>,
+    limit: Option<usize>,
+    token: Option<String>,
+}
+
+fn check_auth(state: &AppState, headers: &HeaderMap, query_token: Option<&str>) -> bool {
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer ").map(str::trim));
+    state.verify_token(bearer.or(query_token))
+}
+
+fn unauthorized_response() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "token inválido ou ausente" })),
+    )
+        .into_response()
+}
+
+pub fn build_router(state: Arc<AppState>) -> Router {
+    let api = Router::new()
+        .route("/api/health", get(health_handler))
+        .route("/api/devices", get(devices_handler))
+        .route("/api/lan-map", get(lan_map_handler))
+        .route("/api/connections", get(connections_handler))
+        .route("/api/alerts", get(alerts_handler))
+        .route("/api/alerts/{id}/ack", post(ack_alert_handler))
+        .route("/api/stats", get(stats_handler))
+        .route("/api/history/connections", get(history_handler))
+        .route("/ws/agent", get(ws_agent_handler))
+        .route("/ws/dashboard", get(ws_dashboard_handler));
+
+    let static_path = PathBuf::from(&state.static_dir);
+    let index_path = static_path.join("index.html");
+
+    let app = if index_path.exists() {
+        api.fallback_service(ServeDir::new(&static_path).fallback(ServeFile::new(index_path)))
+    } else {
+        api.fallback(get(missing_dashboard_handler))
+    };
+
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::list([
+            HeaderValue::from_static("http://127.0.0.1:5173"),
+            HeaderValue::from_static("http://localhost:5173"),
+        ]))
+        .allow_methods([Method::GET, Method::POST])
+        .allow_headers([header::AUTHORIZATION]);
+
+    app.layer(cors)
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            enforce_cloudflare,
+        ))
+        .with_state(state)
+}
+
+async fn enforce_cloudflare(
+    State(state): State<Arc<AppState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let peer: Option<&ConnectInfo<SocketAddr>> = request.extensions().get();
+    let dashboard = request.uri().path() != "/ws/agent";
+    match state
+        .cloudflare
+        .evaluate(peer.map(|p| p.0.ip()), request.headers(), dashboard)
+    {
+        Ok(_) => next.run(request).await,
+        Err(reason) => (StatusCode::FORBIDDEN, Json(json!({ "error": reason }))).into_response(),
+    }
+}
+
+async fn health_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> impl IntoResponse {
+    let auth_required = state.auth_token.is_some();
+    let authenticated = check_auth(&state, &headers, q.token.as_deref());
+    let mut payload = json!({
+        "status": "ok",
+        "service": "artha-hub",
+        "version": env!("CARGO_PKG_VERSION"),
+        "auth_required": auth_required,
+        "cloudflare_only": state.cloudflare.enabled,
+        "threat_intel_indicators": state.threat_intel.len(),
+    });
+    if !auth_required || authenticated {
+        payload["stats"] = json!(state.compute_stats());
+    }
+    Json(payload)
+}
+
+async fn devices_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if !check_auth(&state, &headers, q.token.as_deref()) {
+        return unauthorized_response();
+    }
+    Json(state.list_devices()).into_response()
+}
+
+async fn lan_map_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if !check_auth(&state, &headers, q.token.as_deref()) {
+        return unauthorized_response();
+    }
+    Json(state.lan_map()).into_response()
+}
+
+async fn connections_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<ConnectionQuery>,
+) -> Response {
+    if !check_auth(&state, &headers, q.token.as_deref()) {
+        return unauthorized_response();
+    }
+    let mut list = state.list_connections(q.device_id.as_deref());
+
+    if let Some(cat) = q.category.as_deref() {
+        let lower = cat.to_ascii_lowercase();
+        list.retain(|c| category_str(c.category) == lower);
+    }
+
+    if q.only_external.unwrap_or(false) {
+        list.retain(|c| c.ip_scope == IpScope::Public);
+    }
+
+    if let Some(search) = q.search.as_deref() {
+        let s = search.trim().to_ascii_lowercase();
+        if !s.is_empty() {
+            list.retain(|c| {
+                c.remote_ip.to_ascii_lowercase().contains(&s)
+                    || c.local_ip.to_ascii_lowercase().contains(&s)
+                    || c.remote_port.to_string().contains(&s)
+                    || c.local_port.to_string().contains(&s)
+                    || c.process_name
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .contains(&s)
+                    || c.display_name
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .contains(&s)
+                    || c.remote_rdns
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .contains(&s)
+                    || c.remote_domain
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .contains(&s)
+                    || c.exe_path
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .contains(&s)
+            });
+        }
+    }
+
+    Json(list).into_response()
+}
+
+async fn alerts_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<AlertQuery>,
+) -> Response {
+    if !check_auth(&state, &headers, q.token.as_deref()) {
+        return unauthorized_response();
+    }
+    let mut list = state.list_alerts(q.device_id.as_deref());
+
+    if let Some(sev) = q.severity.as_deref() {
+        let lower = sev.to_ascii_lowercase();
+        list.retain(|a| severity_str(a.severity) == lower);
+    }
+    if q.unacked_only.unwrap_or(false) {
+        list.retain(|a| !a.acknowledged);
+    }
+
+    Json(list).into_response()
+}
+
+async fn ack_alert_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if !check_auth(&state, &headers, q.token.as_deref()) {
+        return unauthorized_response();
+    }
+    match state.acknowledge_alert(&id) {
+        Some(alert) => (StatusCode::OK, Json(alert)).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "alerta não encontrado", "id": id })),
+        )
+            .into_response(),
+    }
+}
+
+async fn stats_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if !check_auth(&state, &headers, q.token.as_deref()) {
+        return unauthorized_response();
+    }
+    Json(state.compute_stats()).into_response()
+}
+
+async fn history_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<HistoryQuery>,
+) -> Response {
+    if !check_auth(&state, &headers, q.token.as_deref()) {
+        return unauthorized_response();
+    }
+    let limit = q.limit.unwrap_or(200).min(1000);
+    let entries = state
+        .storage
+        .load_connection_history(q.device_id.as_deref(), limit)
+        .unwrap_or_default();
+    Json(entries).into_response()
+}
+
+async fn ws_agent_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if !check_auth(&state, &headers, q.token.as_deref()) {
+        warn!("Tentativa de conexão de agente rejeitada: token inválido ou ausente");
+        return (StatusCode::UNAUTHORIZED, "token inválido").into_response();
+    }
+
+    ws.on_upgrade(move |socket| handle_agent_socket(socket, state))
+}
+
+async fn handle_agent_socket(mut socket: WebSocket, state: Arc<AppState>) {
+    let mut registered: Option<(String, u64)> = None;
+
+    while let Some(msg_result) = socket.recv().await {
+        match msg_result {
+            Ok(Message::Text(text)) => match serde_json::from_str::<AgentMessage>(text.as_str()) {
+                Ok(AgentMessage::Register(info)) => {
+                    if let Some((existing_id, _)) = &registered {
+                        if existing_id != &info.id {
+                            warn!(
+                                    "Register duplicado rejeitado: '{}' já registrado nesta conexão (novo: '{}')",
+                                    existing_id, info.id
+                                );
+                            continue;
+                        }
+                    }
+                    info!(
+                        "Agente conectado: {} ({}) [deep_packet={}, arp={}, auth={}]",
+                        info.hostname,
+                        info.id,
+                        info.capabilities.deep_packet,
+                        info.capabilities.arp_monitor,
+                        info.capabilities.auth_logs
+                    );
+                    let device_id = info.id.clone();
+                    let session_id = state.register_device(info);
+                    registered = Some((device_id, session_id));
+                }
+                Ok(AgentMessage::Telemetry(batch)) => {
+                    match &registered {
+                        None => {
+                            warn!(
+                                "Telemetria ignorada: recebida antes de Register (device_id='{}')",
+                                batch.device_id
+                            );
+                            continue;
+                        }
+                        Some((device_id, _)) if device_id != &batch.device_id => {
+                            warn!(
+                                    "Telemetria ignorada: device_id '{}' não corresponde ao registrado '{}'",
+                                    batch.device_id, device_id
+                                );
+                            continue;
+                        }
+                        Some(_) => {}
+                    }
+                    state.process_telemetry(batch);
+                }
+                Ok(AgentMessage::Heartbeat { device_id, .. }) => match &registered {
+                    None => {
+                        warn!(
+                            "Heartbeat ignorado: recebido antes de Register (device_id='{}')",
+                            device_id
+                        );
+                        continue;
+                    }
+                    Some((registered_id, _)) if registered_id != &device_id => {
+                        warn!(
+                            "Heartbeat ignorado: device_id '{}' não corresponde ao registrado '{}'",
+                            device_id, registered_id
+                        );
+                        continue;
+                    }
+                    Some(_) => {}
+                },
+                Err(e) => {
+                    warn!("Mensagem inválida do agente: {e}");
+                }
+            },
+            Ok(Message::Ping(payload)) => {
+                let _ = socket.send(Message::Pong(payload)).await;
+            }
+            Ok(Message::Close(_)) => break,
+            Ok(_) => {}
+            Err(e) => {
+                warn!("Erro no WebSocket do agente: {e}");
+                break;
+            }
+        }
+    }
+
+    if let Some((dev_id, session_id)) = registered {
+        info!("Agente desconectado: {dev_id}");
+        state.mark_device_offline(&dev_id, session_id);
+    }
+}
+
+async fn ws_dashboard_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if !check_auth(&state, &headers, q.token.as_deref()) {
+        warn!("Tentativa de conexão do dashboard rejeitada: token inválido ou ausente");
+        return (StatusCode::UNAUTHORIZED, "token inválido").into_response();
+    }
+    ws.on_upgrade(move |socket| handle_dashboard_socket(socket, state))
+}
+
+async fn handle_dashboard_socket(socket: WebSocket, state: Arc<AppState>) {
+    let (mut sender, mut receiver) = socket.split();
+    let mut rx = state.tx.subscribe();
+
+    // Send immediate initial snapshot.
+    if let Ok(snapshot_json) = serde_json::to_string(&state.snapshot()) {
+        if sender
+            .send(Message::Text(snapshot_json.into()))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+
+    loop {
+        tokio::select! {
+            event = rx.recv() => {
+                match event {
+                    Ok(ev) => {
+                        if let Ok(payload) = serde_json::to_string(&ev) {
+                            if sender.send(Message::Text(payload.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        // Client fell behind; send a fresh snapshot.
+                        if let Ok(snapshot_json) = serde_json::to_string(&state.snapshot()) {
+                            if sender.send(Message::Text(snapshot_json.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            incoming = receiver.next() => {
+                match incoming {
+                    Some(Ok(Message::Ping(data))) => {
+                        if sender.send(Message::Pong(data)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Err(_)) => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+        }
+    }
+}
+
+async fn missing_dashboard_handler() -> Html<&'static str> {
+    Html(
+        "<!doctype html><html lang='pt-BR'><head><meta charset='utf-8'><title>Artha Hub</title>\
+        <style>body{background:#0b1020;color:#e2e8f0;font-family:system-ui;padding:48px;line-height:1.6}code{background:#1e293b;padding:2px 6px;border-radius:4px}</style></head>\
+        <body><h1>Artha Hub está ativo</h1><p>A API e os WebSockets estão rodando, mas <code>web/dist</code> ainda não foi compilado.</p>\
+        <p>Execute <code>cd web && npm install && npm run build</code> para habilitar o Dashboard Web.</p></body></html>",
+    )
+}
+
+fn category_str(c: ProcessCategory) -> &'static str {
+    match c {
+        ProcessCategory::Game => "game",
+        ProcessCategory::Browser => "browser",
+        ProcessCategory::System => "system",
+        ProcessCategory::DevTool => "dev_tool",
+        ProcessCategory::Container => "container",
+        ProcessCategory::NetworkApp => "network_app",
+        ProcessCategory::Other => "other",
+    }
+}
+
+fn severity_str(s: AlertSeverity) -> &'static str {
+    s.as_str()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::Storage;
+    use artha_common::{
+        AlertKind, DashboardEvent, DeviceCapabilities, DeviceInfo, FlowDelta, FlowDirection,
+        PacketAlertSample, Protocol, SocketSnapshot, TelemetryBatch, TlsSniObservation,
+    };
+    use chrono::Utc;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::connect_async;
+    use tokio_tungstenite::tungstenite::Message as TMsg;
+
+    #[tokio::test]
+    async fn test_hub_end_to_end_agent_dashboard_and_rest() {
+        let storage = Storage::open_in_memory().unwrap();
+        let state = AppState::new(
+            storage,
+            None,
+            "/nonexistent/web/dist".into(),
+            false,
+            Arc::new(artha_common::ThreatIntelDb::empty()),
+            false,
+        );
+        let router = build_router(Arc::clone(&state));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let base_ws = format!("ws://{addr}");
+
+        // 1. Connect dashboard subscriber.
+        let (mut dash_ws, _) = connect_async(format!("{base_ws}/ws/dashboard"))
+            .await
+            .unwrap();
+        let snap_msg = dash_ws.next().await.unwrap().unwrap();
+        let snap_text = snap_msg.into_text().unwrap();
+        let snap_ev: DashboardEvent = serde_json::from_str(snap_text.as_str()).unwrap();
+        assert!(matches!(snap_ev, DashboardEvent::Snapshot { .. }));
+
+        // 2. Connect agent and register + send simulated P2P game + port scan.
+        let (mut agent_ws, _) = connect_async(format!("{base_ws}/ws/agent")).await.unwrap();
+        let now = Utc::now();
+        let reg = AgentMessage::Register(DeviceInfo {
+            id: "test-pc".into(),
+            hostname: "gamer-pc".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            local_ips: vec!["192.168.1.10".into()],
+            capabilities: DeviceCapabilities {
+                proc_sockets: true,
+                deep_packet: true,
+                arp_monitor: true,
+                auth_logs: false,
+            },
+            agent_version: "0.1.0".into(),
+            connected_at: now,
+            last_seen: now,
+            online: true,
+            ..DeviceInfo::default()
+        });
+        agent_ws
+            .send(TMsg::Text(serde_json::to_string(&reg).unwrap().into()))
+            .await
+            .unwrap();
+
+        let mut samples = Vec::new();
+        for port in 100..110 {
+            samples.push(PacketAlertSample::SynProbe {
+                src_ip: "203.0.113.9".into(),
+                dst_port: port,
+                count: 1,
+            });
+        }
+
+        let batch = AgentMessage::Telemetry(TelemetryBatch {
+            device_id: "test-pc".into(),
+            timestamp: now,
+            sockets: vec![SocketSnapshot {
+                protocol: Protocol::Udp,
+                local_ip: "0.0.0.0".into(),
+                local_port: 3659,
+                remote_ip: "0.0.0.0".into(),
+                remote_port: 0,
+                state: "UNCONN".into(),
+                inode: 55,
+                pid: Some(9001),
+                process_name: Some("wine64-preloader".into()),
+                display_name: Some("Elden Ring".into()),
+                cmdline: Some("/steamapps/common/Elden Ring/Game/eldenring.exe".into()),
+                uid: 1000,
+                exe_path: None,
+                exe_deleted: false,
+            }],
+            flow_deltas: vec![FlowDelta {
+                protocol: Protocol::Udp,
+                local_ip: "192.168.1.10".into(),
+                local_port: 3659,
+                remote_ip: "187.45.12.99".into(),
+                remote_port: 54122,
+                direction: FlowDirection::Outbound,
+                bytes_tx: 800,
+                bytes_rx: 1200,
+                packets_tx: 6,
+                packets_rx: 9,
+                seen_syn: false,
+                seen_ack: false,
+            }],
+            packet_samples: samples,
+            arp_table: vec![],
+            auth_events: vec![],
+            dns_observations: vec![],
+            tls_observations: vec![],
+        });
+        agent_ws
+            .send(TMsg::Text(serde_json::to_string(&batch).unwrap().into()))
+            .await
+            .unwrap();
+
+        // 3. Wait until dashboard receives AlertUpsert and ConnectionsUpdate.
+        let mut saw_alert = false;
+        let mut saw_peer = false;
+        let mut alert_id = String::new();
+        for _ in 0..10 {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(3), dash_ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let ev: DashboardEvent =
+                serde_json::from_str(msg.into_text().unwrap().as_str()).unwrap();
+            match ev {
+                DashboardEvent::AlertUpsert(a) => {
+                    saw_alert = true;
+                    alert_id = a.id;
+                }
+                DashboardEvent::ConnectionsUpdate { connections, .. }
+                    if connections.iter().any(|c| {
+                        c.remote_ip == "187.45.12.99"
+                            && c.display_name.as_deref() == Some("Elden Ring")
+                    }) =>
+                {
+                    saw_peer = true;
+                }
+                _ => {}
+            }
+            if saw_alert && saw_peer {
+                break;
+            }
+        }
+        assert!(saw_alert, "expected PortScan AlertUpsert on dashboard WS");
+        assert!(
+            saw_peer,
+            "expected correlated UDP game peer on dashboard WS"
+        );
+
+        // 4. Verify REST state and acknowledge alert.
+        let stats = state.compute_stats();
+        assert_eq!(stats.devices_online, 1);
+        assert_eq!(stats.peer_candidates, 1);
+        assert_eq!(stats.active_alerts, 1);
+
+        let acked = state
+            .acknowledge_alert(&alert_id)
+            .expect("alert should ack");
+        assert!(acked.acknowledged);
+        assert_eq!(state.compute_stats().active_alerts, 0);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_hub_threat_intel_tls_domain_and_health_endpoint() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let storage = Storage::open_in_memory().unwrap();
+        let intel = Arc::new(artha_common::ThreatIntelDb::from_text(
+            "steampowered.com",
+            "test",
+        ));
+        let state = AppState::new(
+            storage,
+            None,
+            "/nonexistent/web/dist".into(),
+            false,
+            intel,
+            false,
+        );
+        let router = build_router(Arc::clone(&state));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let base_ws = format!("ws://{addr}");
+        let (mut dash_ws, _) = connect_async(format!("{base_ws}/ws/dashboard"))
+            .await
+            .unwrap();
+        let _snapshot = dash_ws.next().await.unwrap().unwrap();
+
+        let (mut agent_ws, _) = connect_async(format!("{base_ws}/ws/agent")).await.unwrap();
+        let now = Utc::now();
+        let reg = AgentMessage::Register(DeviceInfo {
+            id: "test-pc".into(),
+            hostname: "gamer-pc".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            local_ips: vec!["192.168.1.10".into()],
+            capabilities: DeviceCapabilities {
+                proc_sockets: true,
+                deep_packet: true,
+                arp_monitor: true,
+                auth_logs: false,
+            },
+            agent_version: "0.1.0".into(),
+            connected_at: now,
+            last_seen: now,
+            online: true,
+            ..DeviceInfo::default()
+        });
+        agent_ws
+            .send(TMsg::Text(serde_json::to_string(&reg).unwrap().into()))
+            .await
+            .unwrap();
+
+        let batch = AgentMessage::Telemetry(TelemetryBatch {
+            device_id: "test-pc".into(),
+            timestamp: now,
+            sockets: vec![SocketSnapshot {
+                protocol: Protocol::Tcp,
+                local_ip: "192.168.1.10".into(),
+                local_port: 51000,
+                remote_ip: "151.101.1.140".into(),
+                remote_port: 443,
+                state: "ESTABLISHED".into(),
+                inode: 77,
+                pid: Some(9002),
+                process_name: Some("curl".into()),
+                display_name: None,
+                cmdline: None,
+                uid: 1000,
+                exe_path: None,
+                exe_deleted: false,
+            }],
+            flow_deltas: vec![],
+            packet_samples: vec![],
+            arp_table: vec![],
+            auth_events: vec![],
+            dns_observations: vec![],
+            tls_observations: vec![TlsSniObservation {
+                local_ip: "192.168.1.10".into(),
+                local_port: 51000,
+                remote_ip: "151.101.1.140".into(),
+                remote_port: 443,
+                sni: Some("api.steampowered.com".into()),
+                is_tls: true,
+            }],
+        });
+        agent_ws
+            .send(TMsg::Text(serde_json::to_string(&batch).unwrap().into()))
+            .await
+            .unwrap();
+
+        let mut saw_intel_alert = false;
+        let mut saw_domain = false;
+        for _ in 0..10 {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(3), dash_ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let ev: DashboardEvent =
+                serde_json::from_str(msg.into_text().unwrap().as_str()).unwrap();
+            match ev {
+                DashboardEvent::AlertUpsert(a) => {
+                    if a.kind == AlertKind::ThreatIntelMatch {
+                        saw_intel_alert = true;
+                    }
+                }
+                DashboardEvent::ConnectionsUpdate { connections, .. }
+                    if connections.iter().any(|c| {
+                        c.remote_domain.as_deref() == Some("api.steampowered.com")
+                            && c.threat_match.as_deref() == Some("steampowered.com")
+                    }) =>
+                {
+                    saw_domain = true;
+                }
+                _ => {}
+            }
+            if saw_intel_alert && saw_domain {
+                break;
+            }
+        }
+        assert!(
+            saw_intel_alert,
+            "expected ThreatIntelMatch AlertUpsert from TLS SNI domain"
+        );
+        assert!(
+            saw_domain,
+            "expected remote_domain and threat_match on the TLS connection"
+        );
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(
+                format!("GET /api/health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut raw = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            stream.read_to_end(&mut raw),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let text = String::from_utf8_lossy(&raw).to_string();
+        assert!(
+            text.starts_with("HTTP/1.1 200"),
+            "unexpected response: {text}"
+        );
+        let body = text.split("\r\n\r\n").nth(1).unwrap_or_default();
+        let health: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(health["threat_intel_indicators"], 1);
+
+        server_task.abort();
+    }
+
+    async fn http_call(addr: std::net::SocketAddr, method: &str, path: &str) -> (u16, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            stream.read_to_end(&mut raw),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let status = text
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body = text
+            .split("\r\n\r\n")
+            .nth(1)
+            .unwrap_or_default()
+            .to_string();
+        (status, body)
+    }
+
+    fn assert_ws_unauthorized(err: tokio_tungstenite::tungstenite::Error) {
+        match err {
+            tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                assert_eq!(resp.status(), 401);
+            }
+            other => panic!("expected HTTP 401, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_ws_agent_requires_valid_token_via_header_or_query() {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
+        use tokio_tungstenite::tungstenite::http::HeaderValue;
+
+        let storage = Storage::open_in_memory().unwrap();
+        let state = AppState::new(
+            storage,
+            Some("segredo-teste".into()),
+            "/nonexistent/web/dist".into(),
+            false,
+            Arc::new(artha_common::ThreatIntelDb::empty()),
+            false,
+        );
+        let router = build_router(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let base_ws = format!("ws://{addr}");
+
+        let err = connect_async(format!("{base_ws}/ws/agent"))
+            .await
+            .unwrap_err();
+        assert_ws_unauthorized(err);
+
+        let err = connect_async(format!("{base_ws}/ws/agent?token=errado"))
+            .await
+            .unwrap_err();
+        assert_ws_unauthorized(err);
+
+        let mut wrong_header = format!("{base_ws}/ws/agent")
+            .as_str()
+            .into_client_request()
+            .unwrap();
+        wrong_header
+            .headers_mut()
+            .insert(AUTHORIZATION, HeaderValue::from_static("Bearer errado"));
+        let err = connect_async(wrong_header).await.unwrap_err();
+        assert_ws_unauthorized(err);
+
+        let mut header_req = format!("{base_ws}/ws/agent")
+            .as_str()
+            .into_client_request()
+            .unwrap();
+        header_req.headers_mut().insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer segredo-teste"),
+        );
+        let (mut ws_h, resp_h) = connect_async(header_req).await.unwrap();
+        assert_eq!(resp_h.status(), 101);
+        let _ = ws_h.close(None).await;
+
+        let (mut ws_q, resp_q) = connect_async(format!("{base_ws}/ws/agent?token=segredo-teste"))
+            .await
+            .unwrap();
+        assert_eq!(resp_q.status(), 101);
+        let _ = ws_q.close(None).await;
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_rest_api_integration_filters_ack_history_stats_and_offline() {
+        use serde_json::Value;
+
+        let storage = Storage::open_in_memory().unwrap();
+        let state = AppState::new(
+            storage,
+            None,
+            "/nonexistent/web/dist".into(),
+            false,
+            Arc::new(artha_common::ThreatIntelDb::empty()),
+            false,
+        );
+        let router = build_router(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let (mut agent_ws, _) = connect_async(format!("ws://{addr}/ws/agent"))
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let reg = AgentMessage::Register(DeviceInfo {
+            id: "rest-pc".into(),
+            hostname: "rest-host".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            local_ips: vec!["192.168.1.10".into()],
+            capabilities: DeviceCapabilities {
+                proc_sockets: true,
+                deep_packet: true,
+                arp_monitor: true,
+                auth_logs: false,
+            },
+            agent_version: "0.1.0".into(),
+            connected_at: now,
+            last_seen: now,
+            online: true,
+            ..DeviceInfo::default()
+        });
+        agent_ws
+            .send(TMsg::Text(serde_json::to_string(&reg).unwrap().into()))
+            .await
+            .unwrap();
+
+        let mut samples = Vec::new();
+        for port in 100..110 {
+            samples.push(PacketAlertSample::SynProbe {
+                src_ip: "203.0.113.9".into(),
+                dst_port: port,
+                count: 1,
+            });
+        }
+        samples.push(PacketAlertSample::SynProbe {
+            src_ip: "203.0.113.10".into(),
+            dst_port: 443,
+            count: 45,
+        });
+
+        let batch = AgentMessage::Telemetry(TelemetryBatch {
+            device_id: "rest-pc".into(),
+            timestamp: now,
+            sockets: vec![
+                SocketSnapshot {
+                    protocol: Protocol::Udp,
+                    local_ip: "0.0.0.0".into(),
+                    local_port: 3659,
+                    remote_ip: "0.0.0.0".into(),
+                    remote_port: 0,
+                    state: "UNCONN".into(),
+                    inode: 55,
+                    pid: Some(9001),
+                    process_name: Some("wine64-preloader".into()),
+                    display_name: Some("Elden Ring".into()),
+                    cmdline: Some("/steamapps/common/Elden Ring/Game/eldenring.exe".into()),
+                    uid: 1000,
+                    exe_path: None,
+                    exe_deleted: false,
+                },
+                SocketSnapshot {
+                    protocol: Protocol::Tcp,
+                    local_ip: "192.168.1.10".into(),
+                    local_port: 51000,
+                    remote_ip: "198.51.100.77".into(),
+                    remote_port: 443,
+                    state: "ESTABLISHED".into(),
+                    inode: 77,
+                    pid: Some(9002),
+                    process_name: Some("curl".into()),
+                    display_name: None,
+                    cmdline: None,
+                    uid: 1000,
+                    exe_path: Some("/opt/custom/artha-test-bin".into()),
+                    exe_deleted: false,
+                },
+                SocketSnapshot {
+                    protocol: Protocol::Tcp,
+                    local_ip: "0.0.0.0".into(),
+                    local_port: 22,
+                    remote_ip: "0.0.0.0".into(),
+                    remote_port: 0,
+                    state: "LISTEN".into(),
+                    inode: 78,
+                    pid: Some(9003),
+                    process_name: Some("sshd".into()),
+                    display_name: Some("sshd".into()),
+                    cmdline: Some("/usr/sbin/sshd".into()),
+                    uid: 0,
+                    exe_path: None,
+                    exe_deleted: false,
+                },
+            ],
+            flow_deltas: vec![FlowDelta {
+                protocol: Protocol::Udp,
+                local_ip: "192.168.1.10".into(),
+                local_port: 3659,
+                remote_ip: "187.45.12.99".into(),
+                remote_port: 54122,
+                direction: FlowDirection::Outbound,
+                bytes_tx: 800,
+                bytes_rx: 1200,
+                packets_tx: 6,
+                packets_rx: 9,
+                seen_syn: false,
+                seen_ack: false,
+            }],
+            packet_samples: samples,
+            arp_table: vec![],
+            auth_events: vec![],
+            dns_observations: vec![artha_common::DnsObservation {
+                query_name: "game.example.test".into(),
+                query_type: 1,
+                resolved_ips: vec!["187.45.12.99".into()],
+                is_response: true,
+                is_nxdomain: false,
+                src_ip: "192.168.0.1".into(),
+                dst_ip: "192.168.1.10".into(),
+            }],
+            tls_observations: vec![],
+        });
+        agent_ws
+            .send(TMsg::Text(serde_json::to_string(&batch).unwrap().into()))
+            .await
+            .unwrap();
+
+        // Wait until telemetry is processed and connections are available.
+        let mut initial_conns: Option<Vec<Value>> = None;
+        for _ in 0..80 {
+            let (st, body) = http_call(addr, "GET", "/api/connections").await;
+            if st == 200 {
+                if let Ok(v) = serde_json::from_str::<Vec<Value>>(&body) {
+                    if v.iter().any(|c| c["remote_ip"] == "187.45.12.99") {
+                        initial_conns = Some(v);
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let conns = initial_conns.expect("connections should be available");
+        let game = conns
+            .iter()
+            .find(|c| c["remote_ip"] == "187.45.12.99")
+            .expect("game connection");
+        assert_eq!(game["category"], "game");
+        assert_eq!(game["remote_domain"], "game.example.test");
+        assert!(conns
+            .iter()
+            .any(|c| c["exe_path"] == "/opt/custom/artha-test-bin"));
+
+        // Devices online while WS is connected.
+        let (st, body) = http_call(addr, "GET", "/api/devices").await;
+        assert_eq!(st, 200);
+        let devices: Vec<Value> = serde_json::from_str(&body).unwrap();
+        assert!(devices
+            .iter()
+            .any(|d| d["id"] == "rest-pc" && d["online"] == true));
+
+        // Connection filters.
+        let (st, body) = http_call(addr, "GET", "/api/connections?category=game").await;
+        assert_eq!(st, 200);
+        let game_only: Vec<Value> = serde_json::from_str(&body).unwrap();
+        assert!(!game_only.is_empty());
+        assert!(game_only.iter().all(|c| c["category"] == "game"));
+        assert!(game_only.iter().any(|c| c["remote_ip"] == "187.45.12.99"));
+
+        let (st, body) = http_call(addr, "GET", "/api/connections?only_external=true").await;
+        assert_eq!(st, 200);
+        let external: Vec<Value> = serde_json::from_str(&body).unwrap();
+        assert!(!external.is_empty());
+        assert!(external.iter().all(|c| c["ip_scope"] == "public"));
+
+        let (st, body) = http_call(addr, "GET", "/api/connections?search=game.example.test").await;
+        assert_eq!(st, 200);
+        let by_domain: Vec<Value> = serde_json::from_str(&body).unwrap();
+        assert!(
+            by_domain
+                .iter()
+                .any(|c| c["remote_ip"] == "187.45.12.99"
+                    && c["remote_domain"] == "game.example.test")
+        );
+
+        let (st, body) = http_call(addr, "GET", "/api/connections?search=artha-test-bin").await;
+        assert_eq!(st, 200);
+        let by_exe: Vec<Value> = serde_json::from_str(&body).unwrap();
+        assert!(by_exe
+            .iter()
+            .any(|c| c["exe_path"] == "/opt/custom/artha-test-bin"));
+
+        // Alerts filters and ack.
+        let (st, body) = http_call(addr, "GET", "/api/alerts").await;
+        assert_eq!(st, 200);
+        let alerts: Vec<Value> = serde_json::from_str(&body).unwrap();
+        let critical_id = alerts
+            .iter()
+            .find(|a| a["severity"] == "critical" && a["acknowledged"] == false)
+            .and_then(|a| a["id"].as_str())
+            .expect("critical unacked alert")
+            .to_string();
+
+        let (st, body) = http_call(addr, "GET", "/api/alerts?severity=critical").await;
+        assert_eq!(st, 200);
+        let critical: Vec<Value> = serde_json::from_str(&body).unwrap();
+        assert!(!critical.is_empty());
+        assert!(critical.iter().all(|a| a["severity"] == "critical"));
+
+        let (st, body) = http_call(addr, "POST", &format!("/api/alerts/{critical_id}/ack")).await;
+        assert_eq!(st, 200);
+        let acked: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(acked["id"], critical_id);
+        assert_eq!(acked["acknowledged"], true);
+
+        let (st, _) = http_call(addr, "POST", "/api/alerts/alerta-inexistente/ack").await;
+        assert_eq!(st, 404);
+
+        let (st, body) = http_call(addr, "GET", "/api/alerts?unacked_only=true").await;
+        assert_eq!(st, 200);
+        let unacked: Vec<Value> = serde_json::from_str(&body).unwrap();
+        assert!(unacked.iter().all(|a| a["acknowledged"] == false));
+        assert!(!unacked.iter().any(|a| a["id"] == critical_id));
+
+        // Connection history persisted in SQLite.
+        let (st, body) = http_call(addr, "GET", "/api/history/connections?device_id=rest-pc").await;
+        assert_eq!(st, 200);
+        let history: Vec<Value> = serde_json::from_str(&body).unwrap();
+        assert!(!history.is_empty());
+        assert!(history.iter().all(|e| e["device_id"] == "rest-pc"));
+
+        // Stats coherence against REST lists.
+        let (st, body) = http_call(addr, "GET", "/api/stats").await;
+        assert_eq!(st, 200);
+        let stats: Value = serde_json::from_str(&body).unwrap();
+        let (_, conns_body) = http_call(addr, "GET", "/api/connections").await;
+        let all_conns: Vec<Value> = serde_json::from_str(&conns_body).unwrap();
+        let (_, alerts_body) = http_call(addr, "GET", "/api/alerts").await;
+        let all_alerts: Vec<Value> = serde_json::from_str(&alerts_body).unwrap();
+        assert_eq!(stats["devices_online"], 1);
+        assert_eq!(stats["total_devices"], 1);
+        assert_eq!(
+            stats["active_connections"].as_u64().unwrap() as usize,
+            all_conns.len()
+        );
+        assert_eq!(
+            stats["external_connections"].as_u64().unwrap() as usize,
+            all_conns
+                .iter()
+                .filter(|c| c["ip_scope"] == "public")
+                .count()
+        );
+        assert_eq!(
+            stats["game_connections"].as_u64().unwrap() as usize,
+            all_conns.iter().filter(|c| c["category"] == "game").count()
+        );
+        assert!(stats["game_connections"].as_u64().unwrap() >= 1);
+        assert_eq!(
+            stats["active_alerts"].as_u64().unwrap() as usize,
+            all_alerts
+                .iter()
+                .filter(|a| a["acknowledged"] == false)
+                .count()
+        );
+        assert_eq!(
+            stats["critical_alerts"].as_u64().unwrap() as usize,
+            all_alerts
+                .iter()
+                .filter(|a| a["acknowledged"] == false && a["severity"] == "critical")
+                .count()
+        );
+
+        // Closing agent WS marks device offline.
+        let _ = agent_ws.close(None).await;
+        drop(agent_ws);
+        let mut offline = false;
+        for _ in 0..80 {
+            let (st, body) = http_call(addr, "GET", "/api/devices").await;
+            if st == 200 {
+                if let Ok(devices) = serde_json::from_str::<Vec<Value>>(&body) {
+                    if devices
+                        .iter()
+                        .any(|d| d["id"] == "rest-pc" && d["online"] == false)
+                    {
+                        offline = true;
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(offline, "device should be online=false after WS close");
+        server_task.abort();
+    }
+
+    async fn raw_http(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> (u16, String, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: 0\r\n"
+        );
+        for (k, v) in headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            stream.read_to_end(&mut raw),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let status = text
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let mut parts = text.splitn(2, "\r\n\r\n");
+        let head = parts.next().unwrap_or_default().to_string();
+        let body = parts.next().unwrap_or_default().to_string();
+        (status, head, body)
+    }
+
+    fn test_device_info(id: &str) -> DeviceInfo {
+        let now = Utc::now();
+        DeviceInfo {
+            id: id.into(),
+            hostname: format!("host-{id}"),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            local_ips: vec!["192.168.1.10".into()],
+            capabilities: DeviceCapabilities {
+                proc_sockets: true,
+                deep_packet: true,
+                arp_monitor: true,
+                auth_logs: false,
+            },
+            agent_version: "0.1.0".into(),
+            connected_at: now,
+            last_seen: now,
+            online: true,
+            ..DeviceInfo::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn cloudflare_only_accepts_headers_from_trusted_proxy() {
+        use crate::cloudflare::CloudflarePolicy;
+
+        let state = AppState::new_with_cloudflare(
+            Storage::open_in_memory().unwrap(),
+            None,
+            "/nonexistent/web/dist".into(),
+            false,
+            Arc::new(artha_common::ThreatIntelDb::empty()),
+            false,
+            CloudflarePolicy {
+                enabled: true,
+                bypass_localhost: false,
+                ..Default::default()
+            },
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build_router(state).into_make_service_with_connect_info::<SocketAddr>();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        assert_eq!(raw_http(addr, "GET", "/api/health", &[]).await.0, 403);
+        let (status, _, body) = raw_http(
+            addr,
+            "GET",
+            "/api/health",
+            &[
+                ("CF-Connecting-IP", "198.51.100.50"),
+                ("CF-Ray", "test-ray"),
+            ],
+        )
+        .await;
+        assert_eq!(status, 200);
+        let health: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(health["cloudflare_only"], true);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn agents_publish_lan_map_and_raise_one_critical_cross_node_alert() {
+        use artha_common::{ArpEntry, LanSubnetMap, SecurityAlert};
+
+        let state = AppState::new(
+            Storage::open_in_memory().unwrap(),
+            Some("test-token".into()),
+            "/nonexistent/web/dist".into(),
+            false,
+            Arc::new(artha_common::ThreatIntelDb::empty()),
+            false,
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build_router(Arc::clone(&state));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let (mut dashboard, _) =
+            connect_async(format!("ws://{addr}/ws/dashboard?token=test-token"))
+                .await
+                .unwrap();
+        let initial = dashboard
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap();
+        assert!(matches!(serde_json::from_str(&initial).unwrap(),
+            DashboardEvent::Snapshot { lan_map, .. } if lan_map.is_empty()));
+        let mut agents = Vec::new();
+        for (id, ip, mac) in [
+            ("a", "192.168.0.10", "00:11:22:33:44:55"),
+            ("b", "192.168.0.11", "00:11:22:33:44:56"),
+        ] {
+            let (mut ws, _) = connect_async(format!("ws://{addr}/ws/agent?token=test-token"))
+                .await
+                .unwrap();
+            let mut device = test_device_info(id);
+            device.local_ips = vec![ip.into()];
+            device.subnets = vec!["192.168.0.0/24".into()];
+            device.gateway_ip = Some("192.168.0.1".into());
+            let register = serde_json::to_string(&AgentMessage::Register(device)).unwrap();
+            ws.send(TMsg::Text(register.into())).await.unwrap();
+            let batch = TelemetryBatch {
+                device_id: id.into(),
+                timestamp: Utc::now(),
+                sockets: vec![],
+                flow_deltas: vec![],
+                packet_samples: vec![],
+                arp_table: vec![ArpEntry {
+                    ip: "192.168.0.1".into(),
+                    mac: mac.into(),
+                    interface: "eth0".into(),
+                }],
+                auth_events: vec![],
+                dns_observations: vec![],
+                tls_observations: vec![],
+            };
+            let telemetry = serde_json::to_string(&AgentMessage::Telemetry(batch)).unwrap();
+            ws.send(TMsg::Text(telemetry.clone().into())).await.unwrap();
+            ws.send(TMsg::Text(telemetry.into())).await.unwrap();
+            agents.push(ws);
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while let Some(Ok(msg)) = dashboard.next().await {
+                let event = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                if matches!(event, DashboardEvent::LanMapUpdate(maps) if maps.iter().any(|m| m.conflict_count > 0)) {
+                    return;
+                }
+            }
+            panic!("map update missing");
+        }).await.unwrap();
+
+        assert_eq!(http_call(addr, "GET", "/api/lan-map").await.0, 401);
+        let (status, body) = http_call(addr, "GET", "/api/lan-map?token=test-token").await;
+        assert_eq!(status, 200);
+        let maps: Vec<LanSubnetMap> = serde_json::from_str(&body).unwrap();
+        let map = &maps[0];
+        assert_eq!(map.subnet, "192.168.0.0/24");
+        let gateway = map.hosts.iter().find(|host| host.is_gateway).unwrap();
+        assert!(gateway.mac_conflict);
+        assert_eq!(gateway.seen_by, ["a", "b"]);
+        let (status, body) = http_call(addr, "GET", "/api/alerts?token=test-token").await;
+        assert_eq!(status, 200);
+        let alerts: Vec<SecurityAlert> = serde_json::from_str(&body).unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].kind, AlertKind::ArpSpoofing);
+        assert_eq!(alerts[0].severity, AlertSeverity::Critical);
+        server.abort();
+    }
+
+    fn batch_with_port_scan(device_id: &str) -> TelemetryBatch {
+        let now = Utc::now();
+        let mut samples = Vec::new();
+        for port in 100..110u16 {
+            samples.push(PacketAlertSample::SynProbe {
+                src_ip: "203.0.113.9".into(),
+                dst_port: port,
+                count: 1,
+            });
+        }
+        TelemetryBatch {
+            device_id: device_id.into(),
+            timestamp: now,
+            sockets: vec![],
+            flow_deltas: vec![],
+            packet_samples: samples,
+            arp_table: vec![],
+            auth_events: vec![],
+            dns_observations: vec![],
+            tls_observations: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn test_rest_and_dashboard_require_auth_and_health_omits_stats() {
+        use serde_json::Value;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
+        use tokio_tungstenite::tungstenite::http::HeaderValue;
+
+        let storage = Storage::open_in_memory().unwrap();
+        let state = AppState::new(
+            storage,
+            Some("segredo-teste".into()),
+            "/nonexistent/web/dist".into(),
+            false,
+            Arc::new(artha_common::ThreatIntelDb::empty()),
+            false,
+        );
+        let router = build_router(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let base_ws = format!("ws://{addr}");
+
+        // Register an agent and produce an alert so POST ack can return 200.
+        let mut agent_req = format!("{base_ws}/ws/agent")
+            .as_str()
+            .into_client_request()
+            .unwrap();
+        agent_req.headers_mut().insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer segredo-teste"),
+        );
+        let (mut agent_ws, _) = connect_async(agent_req).await.unwrap();
+        agent_ws
+            .send(TMsg::Text(
+                serde_json::to_string(&AgentMessage::Register(test_device_info("auth-pc")))
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        agent_ws
+            .send(TMsg::Text(
+                serde_json::to_string(&AgentMessage::Telemetry(batch_with_port_scan("auth-pc")))
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let mut alert_id = String::new();
+        for _ in 0..80 {
+            let (st, _, body) = raw_http(
+                addr,
+                "GET",
+                "/api/alerts",
+                &[("Authorization", "Bearer segredo-teste")],
+            )
+            .await;
+            if st == 200 {
+                let list: Vec<Value> = serde_json::from_str(&body).unwrap_or_default();
+                if let Some(a) = list.first() {
+                    alert_id = a["id"].as_str().unwrap_or_default().to_string();
+                    if !alert_id.is_empty() {
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(!alert_id.is_empty(), "expected an alert from telemetry");
+
+        // Health remains public but omits stats without auth.
+        let (st, _, body) = raw_http(addr, "GET", "/api/health", &[]).await;
+        assert_eq!(st, 200);
+        let health: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(health["status"], "ok");
+        assert_eq!(health["auth_required"], true);
+        assert_eq!(health["service"], "artha-hub");
+        assert!(health.get("version").is_some());
+        assert!(health.get("threat_intel_indicators").is_some());
+        assert!(
+            health.get("stats").is_none(),
+            "stats must be omitted when not authed"
+        );
+
+        let (st, _, body) = raw_http(
+            addr,
+            "GET",
+            "/api/health",
+            &[("Authorization", "Bearer segredo-teste")],
+        )
+        .await;
+        assert_eq!(st, 200);
+        let health_authed: Value = serde_json::from_str(&body).unwrap();
+        assert!(health_authed.get("stats").is_some());
+
+        let protected = [
+            ("GET", "/api/devices"),
+            ("GET", "/api/connections"),
+            ("GET", "/api/alerts"),
+            ("POST", "/api/alerts/qualquer-id/ack"),
+            ("GET", "/api/stats"),
+            ("GET", "/api/history/connections"),
+        ];
+        for (method, path) in protected {
+            let (st, _, _) = raw_http(addr, method, path, &[]).await;
+            assert_eq!(st, 401, "{method} {path} must require auth without token");
+            let (st, _, _) = raw_http(
+                addr,
+                method,
+                path,
+                &[("Authorization", "Bearer segredo-teste")],
+            )
+            .await;
+            assert_ne!(st, 401, "{method} {path} must accept Bearer token");
+        }
+        // Query token also works.
+        let (st, _, _) = raw_http(addr, "GET", "/api/devices?token=segredo-teste", &[]).await;
+        assert_eq!(st, 200);
+        // Ack with valid auth returns 200.
+        let (st, _, _) = raw_http(
+            addr,
+            "POST",
+            &format!("/api/alerts/{alert_id}/ack"),
+            &[("Authorization", "Bearer segredo-teste")],
+        )
+        .await;
+        assert_eq!(st, 200);
+
+        // Dashboard WS requires auth and accepts header or query token.
+        let err = connect_async(format!("{base_ws}/ws/dashboard"))
+            .await
+            .unwrap_err();
+        assert_ws_unauthorized(err);
+        let err = connect_async(format!("{base_ws}/ws/dashboard?token=errado"))
+            .await
+            .unwrap_err();
+        assert_ws_unauthorized(err);
+
+        let mut dash_req = format!("{base_ws}/ws/dashboard")
+            .as_str()
+            .into_client_request()
+            .unwrap();
+        dash_req.headers_mut().insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer segredo-teste"),
+        );
+        let (mut dash_h, resp_h) = connect_async(dash_req).await.unwrap();
+        assert_eq!(resp_h.status(), 101);
+        let _ = dash_h.close(None).await;
+        let (mut dash_q, resp_q) =
+            connect_async(format!("{base_ws}/ws/dashboard?token=segredo-teste"))
+                .await
+                .unwrap();
+        assert_eq!(resp_q.status(), 101);
+        let _ = dash_q.close(None).await;
+
+        // CORS must not allow arbitrary origins.
+        for method in ["OPTIONS", "GET"] {
+            let (_, head, _) = raw_http(
+                addr,
+                method,
+                "/api/health",
+                &[
+                    ("Origin", "https://evil.example"),
+                    ("Access-Control-Request-Method", "POST"),
+                    ("Access-Control-Request-Headers", "authorization"),
+                ],
+            )
+            .await;
+            let lower = head.to_ascii_lowercase();
+            assert!(
+                !lower.contains("access-control-allow-origin: *"),
+                "CORS must not return wildcard origin"
+            );
+            assert!(
+                !lower.contains("evil.example"),
+                "CORS must not reflect evil origin"
+            );
+        }
+
+        let _ = agent_ws.close(None).await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_telemetry_before_register_is_ignored() {
+        let storage = Storage::open_in_memory().unwrap();
+        let state = AppState::new(
+            storage,
+            None,
+            "/nonexistent/web/dist".into(),
+            false,
+            Arc::new(artha_common::ThreatIntelDb::empty()),
+            false,
+        );
+        let router = build_router(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let (mut ws, _) = connect_async(format!("ws://{addr}/ws/agent"))
+            .await
+            .unwrap();
+        let batch = AgentMessage::Telemetry(batch_with_port_scan("ghost-pc"));
+        ws.send(TMsg::Text(serde_json::to_string(&batch).unwrap().into()))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+        assert!(state.list_devices().is_empty(), "no device must be created");
+        assert!(
+            state.list_connections(None).is_empty(),
+            "no connections must be created"
+        );
+        assert!(
+            state.list_alerts(None).is_empty(),
+            "no alerts must be created"
+        );
+
+        let _ = ws.close(None).await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_telemetry_with_other_device_id_is_ignored() {
+        let storage = Storage::open_in_memory().unwrap();
+        let state = AppState::new(
+            storage,
+            None,
+            "/nonexistent/web/dist".into(),
+            false,
+            Arc::new(artha_common::ThreatIntelDb::empty()),
+            false,
+        );
+        let router = build_router(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let (mut ws, _) = connect_async(format!("ws://{addr}/ws/agent"))
+            .await
+            .unwrap();
+        let reg = AgentMessage::Register(test_device_info("real-pc"));
+        ws.send(TMsg::Text(serde_json::to_string(&reg).unwrap().into()))
+            .await
+            .unwrap();
+        for _ in 0..40 {
+            if state.list_devices().iter().any(|d| d.id == "real-pc") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let bad = AgentMessage::Telemetry(batch_with_port_scan("other-pc"));
+        ws.send(TMsg::Text(serde_json::to_string(&bad).unwrap().into()))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+        let devices = state.list_devices();
+        assert_eq!(devices.len(), 1, "only registered device must exist");
+        assert_eq!(devices[0].id, "real-pc");
+        assert!(state.list_connections(None).is_empty());
+        assert!(state.list_alerts(None).is_empty());
+
+        let _ = ws.close(None).await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn test_session_generation_prevents_old_close_from_marking_offline() {
+        let storage = Storage::open_in_memory().unwrap();
+        let state = AppState::new(
+            storage,
+            None,
+            "/nonexistent/web/dist".into(),
+            false,
+            Arc::new(artha_common::ThreatIntelDb::empty()),
+            false,
+        );
+        let router = build_router(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let reg = AgentMessage::Register(test_device_info("multi-pc"));
+        let reg_text = serde_json::to_string(&reg).unwrap();
+
+        let (mut ws1, _) = connect_async(format!("ws://{addr}/ws/agent"))
+            .await
+            .unwrap();
+        ws1.send(TMsg::Text(reg_text.clone().into())).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+        let (mut ws2, _) = connect_async(format!("ws://{addr}/ws/agent"))
+            .await
+            .unwrap();
+        ws2.send(TMsg::Text(reg_text.into())).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+        // Closing the older connection must keep the device online.
+        let _ = ws1.close(None).await;
+        drop(ws1);
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let devices = state.list_devices();
+        assert_eq!(devices.len(), 1);
+        assert!(
+            devices[0].online,
+            "old session close must not mark device offline"
+        );
+
+        // Closing the newest connection marks it offline.
+        let _ = ws2.close(None).await;
+        drop(ws2);
+        let mut offline = false;
+        for _ in 0..80 {
+            if state
+                .list_devices()
+                .iter()
+                .any(|d| d.id == "multi-pc" && !d.online)
+            {
+                offline = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(offline, "new session close must mark device offline");
+
+        server_task.abort();
+    }
+}

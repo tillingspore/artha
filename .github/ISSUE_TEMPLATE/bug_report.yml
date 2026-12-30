@@ -1,0 +1,31 @@
+name: Bug report
+description: Reporte um erro reproduzível no Artha
+labels: ["bug"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problema
+      description: O que aconteceu e em qual cenário real?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Como reproduzir
+      description: Comando exato, configuração relevante (sem tokens/IPs pessoais) e saída observada.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Comportamento esperado
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Ambiente
+      description: Ex.: Linux x86_64, kernel, rustc, node, modo padrão ou CAP_NET_RAW
+    validations:
+      required: true

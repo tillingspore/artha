@@ -1,0 +1,35 @@
+# Copie para artha.toml e ajuste o domínio. Defina ARTHA_TOKEN no ambiente
+# do Hub e de cada agente para usar o mesmo token sem gravá-lo neste arquivo.
+
+[hub]
+# Destino do hostname público no cloudflared: http://127.0.0.1:8787
+bind = "127.0.0.1:8787"
+db = "./artha.db"
+static_dir = "./web/dist"
+cloudflare_only = true
+cloudflare_bypass_localhost = false
+trusted_proxies = ["127.0.0.1/32", "::1/128"]
+# Para Dashboard e API, após configurar e validar Cloudflare Access no túnel:
+# cloudflare_access_email_domain = "exemplo.com"
+# threat_intel = "./config/threat-intel.example.txt"
+# rdns = true
+# notify = false
+
+# Perfil para uma VPS com IP público.
+[agent]
+hub_url = "wss://artha.exemplo.com/ws/agent"
+device_name = "vps"
+exposure = "public"
+enforcement = "passive"
+tags = ["vps", "producao"]
+poll_ms = 500
+pcap = true
+auth = true
+
+# Em um PC doméstico, substitua o bloco [agent] acima por este perfil:
+# [agent]
+# hub_url = "wss://artha.exemplo.com/ws/agent"
+# device_name = "pc-casa"
+# exposure = "private"
+# enforcement = "passive"
+# tags = ["casa", "lan"]

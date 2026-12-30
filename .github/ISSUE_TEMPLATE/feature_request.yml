@@ -1,0 +1,25 @@
+name: Feature request
+description: Proponha uma melhoria ou funcionalidade antes de abrir PR
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: use_case
+    attributes:
+      label: Caso de uso real
+      description: Qual problema concreto essa mudança resolve?
+    validations:
+      required: true
+  - type: textarea
+    id: approach
+    attributes:
+      label: Abordagem proposta
+      description: Em poucas linhas, onde e como implementar sem ampliar o escopo.
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: Critérios de verificação
+      description: Como testar que a mudança funciona (testes unitários, integração ou live).
+    validations:
+      required: true

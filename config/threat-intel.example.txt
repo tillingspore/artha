@@ -1,0 +1,9 @@
+# Base local opcional. Importe indicadores oficiais atualizados manualmente e
+# revise licença/termos das fontes antes de distribuir listas.
+# Abuse.ch Feodo Tracker: exporte IPs do tracker em texto/CSV compatível.
+# Spamhaus DROP: use as redes CIDR publicadas em drop.txt.
+# URLhaus: extraia hosts/domínios das URLs da exportação CSV.
+# Formatos aceitos: indicador ou indicador,fonte,motivo.
+203.0.113.66,exemplo-local,IP de teste RFC 5737
+198.51.100.0/24,exemplo-local,Faixa de teste RFC 5737
+malware-test.invalid,exemplo-local,Domínio reservado de teste
