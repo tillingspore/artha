@@ -2,10 +2,10 @@ use crate::reputation::normalize_source_ip;
 use crate::state::AppState;
 use artha_common::classifier::normalize_ip_str;
 use artha_common::{AgentMessage, AlertSeverity, IpReputationTier, IpScope, ProcessCategory};
-use axum::extract::rejection::JsonRejection;
+use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Path, Query, Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -298,7 +298,6 @@ async fn history_handler(
 struct ReputationQuery {
     tier: Option<String>,
     limit: Option<usize>,
-    token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -311,14 +310,28 @@ fn bad_request(message: &str) -> Response {
     (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response()
 }
 
+/// Token da query lido com `TokenQuery`, que ignora os demais parâmetros. Assim um
+/// `limit` inválido não impede a autenticação por `?token=`.
+fn token_from_uri(uri: &Uri) -> Option<String> {
+    Query::<TokenQuery>::try_from_uri(uri)
+        .ok()
+        .and_then(|Query(q)| q.token)
+}
+
+// Em todas as rotas de reputação a autenticação vem primeiro. Extratores falíveis
+// (`Path`, `Query`, `Json`) são recebidos como `Result` e tratados só depois de `check_auth`.
+
 async fn reputation_list_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Query(q): Query<ReputationQuery>,
+    uri: Uri,
 ) -> Response {
-    if !check_auth(&state, &headers, q.token.as_deref()) {
+    if !check_auth(&state, &headers, token_from_uri(&uri).as_deref()) {
         return unauthorized_response();
     }
+    let Ok(Query(q)) = Query::<ReputationQuery>::try_from_uri(&uri) else {
+        return bad_request("parâmetros inválidos");
+    };
     let tier = match q.tier.as_deref() {
         None => None,
         Some(raw) => match IpReputationTier::parse(raw) {
@@ -333,38 +346,51 @@ async fn reputation_list_handler(
 async fn reputation_detail_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Path(ip): Path<String>,
-    Query(q): Query<TokenQuery>,
+    uri: Uri,
+    path: Result<Path<String>, PathRejection>,
 ) -> Response {
-    if !check_auth(&state, &headers, q.token.as_deref()) {
+    if !check_auth(&state, &headers, token_from_uri(&uri).as_deref()) {
         return unauthorized_response();
     }
+    let Ok(Path(ip)) = path else {
+        return bad_request("IP inválido");
+    };
     let normalized = normalize_ip_str(ip.trim());
     if normalized.parse::<IpAddr>().is_err() {
         return bad_request("IP inválido");
     }
     match state.reputation_detail(&normalized, 100) {
-        Some((entry, events)) => Json(json!({ "entry": entry, "events": events })).into_response(),
-        None => (
+        Ok(Some((entry, events))) => {
+            Json(json!({ "entry": entry, "events": events })).into_response()
+        }
+        Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "IP sem reputação registrada", "ip": normalized })),
+        )
+            .into_response(),
+        Err(message) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": message })),
         )
             .into_response(),
     }
 }
 
-/// O corpo é extraído como `Result` para que a autenticação seja verificada antes de
-/// qualquer resposta de erro de JSON.
+/// O corpo é o último argumento e chega como `Result`, para que a autenticação responda
+/// antes de qualquer erro de JSON.
 async fn reputation_allowlist_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Path(ip): Path<String>,
-    Query(q): Query<TokenQuery>,
+    uri: Uri,
+    path: Result<Path<String>, PathRejection>,
     body: Result<Json<AllowlistBody>, JsonRejection>,
 ) -> Response {
-    if !check_auth(&state, &headers, q.token.as_deref()) {
+    if !check_auth(&state, &headers, token_from_uri(&uri).as_deref()) {
         return unauthorized_response();
     }
+    let Ok(Path(ip)) = path else {
+        return bad_request("IP inválido");
+    };
     let Some(normalized) = normalize_source_ip(&ip) else {
         return bad_request("IP inválido ou não suportado");
     };
@@ -1581,6 +1607,101 @@ mod tests {
         assert_eq!(fresh["score"], 0);
         assert_eq!(fresh["tier"], "clean");
         assert_eq!(fresh["allowlisted"], true);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn reputation_auth_precedes_extractor_errors() {
+        let state = AppState::new(
+            Storage::open_in_memory().unwrap(),
+            Some("segredo-teste".into()),
+            "/nonexistent/web/dist".into(),
+            false,
+            Arc::new(artha_common::ThreatIntelDb::empty()),
+            false,
+        );
+        state.set_ip_allowlist("2001:db8::1", true, None).unwrap();
+        let router = build_router(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let json_headers = [("Content-Type", "application/json")];
+
+        // Sem token, nenhum erro de extrator vaza: sempre 401.
+        let (status, _, _) = raw_http(addr, "GET", "/api/reputation?limit=notanumber", &[]).await;
+        assert_eq!(status, 401);
+        let (status, _, _) = raw_http(addr, "GET", "/api/reputation/%FF", &[]).await;
+        assert_eq!(status, 401);
+        let (status, _, _) = raw_http_with_body(
+            addr,
+            "POST",
+            "/api/reputation/%FF/allowlist",
+            &json_headers,
+            "{bad json",
+        )
+        .await;
+        assert_eq!(status, 401);
+
+        // Com token válido, os erros de parâmetro viram 400.
+        let (status, _, _) = raw_http(
+            addr,
+            "GET",
+            "/api/reputation?limit=notanumber&token=segredo-teste",
+            &[],
+        )
+        .await;
+        assert_eq!(status, 400);
+        let (status, _, _) = raw_http(
+            addr,
+            "GET",
+            "/api/reputation?limit=notanumber",
+            &[("Authorization", "Bearer segredo-teste")],
+        )
+        .await;
+        assert_eq!(status, 400);
+
+        // IPv6 percent-codificado é decodificado e encontrado.
+        let (status, _, body) = raw_http(
+            addr,
+            "GET",
+            "/api/reputation/2001%3Adb8%3A%3A1?token=segredo-teste",
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200);
+        let detail: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(detail["entry"]["ip"], "2001:db8::1");
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn reputation_detail_reports_storage_failure_as_500() {
+        let state = AppState::new(
+            Storage::open_in_memory().unwrap(),
+            None,
+            "/nonexistent/web/dist".into(),
+            false,
+            Arc::new(artha_common::ThreatIntelDb::empty()),
+            false,
+        );
+        seed_port_scan(&state, "rep-r5");
+        state
+            .storage
+            .execute_sql_for_test("DROP TABLE ip_reputation_events")
+            .unwrap();
+        let router = build_router(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let (status, _, body) = raw_http(addr, "GET", "/api/reputation/203.0.113.9", &[]).await;
+        assert_eq!(status, 500);
+        assert!(body.contains("error"));
+        assert!(!body.contains("\"events\""));
         server_task.abort();
     }
 

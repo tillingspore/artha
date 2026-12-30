@@ -5,13 +5,19 @@
 //! - Um alerta contribui para o score somente quando o `event_count` observado é maior que
 //!   o último `event_count` já contabilizado para o mesmo `alert.id`. Reemissões e updates
 //!   (ex.: rDNS) com o mesmo contador não somam de novo.
-//! - Cada contribuição soma `base(severidade)` mais `+20` quando o dispositivo que reportou
-//!   ainda não está em `distinct_devices` e a lista não está vazia (ou seja, a partir do
-//!   segundo dispositivo distinto que reporta o mesmo IP).
+//! - Cada contribuição soma `base(severidade)`. Soma também `+20` quando o dispositivo que
+//!   reportou ainda não está em `distinct_devices`, a lista não está vazia e ainda há vaga em
+//!   `distinct_devices` (o bônus só é dado quando o dispositivo é de fato adicionado).
 //! - `total_alerts` cresce pelo número de novas ocorrências (`event_count - último_contado`).
 //! - `score` satura em [`MAX_SCORE`]. O `score_delta` registrado no evento é o valor nominal
 //!   da contribuição, mesmo quando o teto já foi atingido.
 //! - IPs em allowlist continuam acumulando score, mas o tier fica sempre `Clean`.
+//! - Ao atingir `max_entries`, um IP novo substitui a entrada não allowlisted de menor
+//!   `(score, last_seen, ip)`. Se todas forem allowlisted, o IP novo não é inserido.
+//!
+//! O motor separa cálculo e publicação: [`ReputationStore::prepare_alert`] e
+//! [`ReputationStore::preview_allowlist`] não mudam estado; só `apply_update` e
+//! `commit_entry` publicam, depois que o SQLite confirmou a transação.
 
 use artha_common::classifier::normalize_ip_str;
 use artha_common::{
@@ -22,7 +28,11 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 
 /// Limite de alertas acompanhados pelo mapa de deduplicação.
-const MAX_TRACKED_ALERTS: usize = 10_000;
+pub const MAX_TRACKED_ALERTS: usize = 10_000;
+/// Limite de IPs mantidos em memória e no SQLite.
+pub const MAX_REPUTATION_ENTRIES: usize = 50_000;
+/// Limite de dispositivos distintos guardados por IP.
+pub const MAX_DISTINCT_DEVICES: usize = 128;
 const MAX_RECENT_KINDS: usize = 10;
 const MAX_SCORE: u32 = 1000;
 const CROSS_DEVICE_BONUS: u32 = 20;
@@ -35,11 +45,34 @@ struct TrackedAlert {
     touched: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ReputationStore {
     entries: HashMap<String, IpReputationEntry>,
     tracked_alerts: HashMap<String, TrackedAlert>,
     sequence: u64,
+    max_entries: usize,
+}
+
+impl Default for ReputationStore {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            tracked_alerts: HashMap::new(),
+            sequence: 0,
+            max_entries: MAX_REPUTATION_ENTRIES,
+        }
+    }
+}
+
+/// Resultado calculado de um alerta, pronto para ser persistido e depois aplicado.
+#[derive(Debug, Clone)]
+pub struct ReputationUpdate {
+    pub entry: IpReputationEntry,
+    pub event: IpReputationEvent,
+    pub alert_id: String,
+    pub event_count: u64,
+    pub touched: u64,
+    pub evicted_ip: Option<String>,
 }
 
 fn severity_base(severity: AlertSeverity) -> u32 {
@@ -86,78 +119,95 @@ fn push_recent_kind(kinds: &mut Vec<AlertKind>, kind: AlertKind) {
     kinds.truncate(MAX_RECENT_KINDS);
 }
 
+fn blank_entry(
+    ip: String,
+    first_seen: DateTime<Utc>,
+    last_seen: DateTime<Utc>,
+) -> IpReputationEntry {
+    IpReputationEntry {
+        ip,
+        score: 0,
+        tier: IpReputationTier::Clean,
+        total_alerts: 0,
+        distinct_devices: Vec::new(),
+        recent_kinds: Vec::new(),
+        first_seen,
+        last_seen,
+        allowlisted: false,
+        notes: None,
+    }
+}
+
 impl ReputationStore {
-    pub fn from_entries(entries: Vec<IpReputationEntry>) -> Self {
-        let entries = entries
-            .into_iter()
-            .map(|entry| (entry.ip.clone(), entry))
-            .collect();
+    /// Restaura o motor a partir do estado persistido: entradas e mapa de deduplicação
+    /// `(alert_id, event_count, touched)`. A sequência continua a partir do maior `touched`.
+    pub fn from_persisted(entries: Vec<IpReputationEntry>, dedup: Vec<(String, u64, u64)>) -> Self {
+        let mut store = Self {
+            entries: entries
+                .into_iter()
+                .map(|entry| (entry.ip.clone(), entry))
+                .collect(),
+            ..Self::default()
+        };
+        for (alert_id, count, touched) in dedup {
+            store.sequence = store.sequence.max(touched);
+            store
+                .tracked_alerts
+                .insert(alert_id, TrackedAlert { count, touched });
+        }
+        store.trim_tracked_alerts();
+        store
+    }
+
+    /// Versão com limite de entradas customizado, usada nos testes de despejo.
+    #[cfg(test)]
+    pub fn with_max_entries(max_entries: usize) -> Self {
         Self {
-            entries,
-            tracked_alerts: HashMap::new(),
-            sequence: 0,
+            max_entries,
+            ..Self::default()
         }
     }
 
-    fn next_sequence(&mut self) -> u64 {
-        self.sequence += 1;
-        self.sequence
-    }
-
-    /// Registra um alerta. Retorna a entrada atualizada e o evento gerado, ou `None` quando
-    /// o alerta não contribui (sem IP utilizável ou sem incremento de `event_count`).
-    pub fn record_alert(
-        &mut self,
-        alert: &SecurityAlert,
-    ) -> Option<(IpReputationEntry, IpReputationEvent)> {
+    /// Calcula o efeito de um alerta sem alterar o motor. Retorna `None` quando o alerta
+    /// não contribui (sem IP utilizável, sem incremento de `event_count` ou sem espaço
+    /// para um IP novo sem despejar allowlist).
+    pub fn prepare_alert(&self, alert: &SecurityAlert) -> Option<ReputationUpdate> {
         let ip = normalize_source(alert.source_ip.as_deref())?;
         let last_count = self.tracked_alerts.get(&alert.id).map_or(0, |t| t.count);
         if alert.event_count <= last_count {
             return None;
         }
         let new_occurrences = alert.event_count - last_count;
-        let sequence = self.next_sequence();
+        let touched = self.sequence + 1;
 
-        let entry = self
-            .entries
-            .entry(ip.clone())
-            .or_insert_with(|| IpReputationEntry {
-                ip: ip.clone(),
-                score: 0,
-                tier: IpReputationTier::Clean,
-                total_alerts: 0,
-                distinct_devices: Vec::new(),
-                recent_kinds: Vec::new(),
-                first_seen: alert.first_seen,
-                last_seen: alert.last_seen,
-                allowlisted: false,
-                notes: None,
-            });
+        let existing = self.entries.get(&ip);
+        let evicted_ip = if existing.is_none() && self.entries.len() >= self.max_entries {
+            Some(self.eviction_victim()?)
+        } else {
+            None
+        };
+        let mut entry = existing
+            .cloned()
+            .unwrap_or_else(|| blank_entry(ip.clone(), alert.first_seen, alert.last_seen));
 
-        let cross_device = !entry.distinct_devices.is_empty()
-            && !entry.distinct_devices.contains(&alert.device_id);
-        let bonus = if cross_device { CROSS_DEVICE_BONUS } else { 0 };
+        let is_new_device = !entry.distinct_devices.contains(&alert.device_id);
+        let has_room = entry.distinct_devices.len() < MAX_DISTINCT_DEVICES;
+        let bonus = if is_new_device && has_room && !entry.distinct_devices.is_empty() {
+            CROSS_DEVICE_BONUS
+        } else {
+            0
+        };
         let score_delta = severity_base(alert.severity) + bonus;
 
         entry.score = entry.score.saturating_add(score_delta).min(MAX_SCORE);
         entry.total_alerts = entry.total_alerts.saturating_add(new_occurrences);
-        if !entry.distinct_devices.contains(&alert.device_id) {
+        if is_new_device && has_room {
             entry.distinct_devices.push(alert.device_id.clone());
         }
         push_recent_kind(&mut entry.recent_kinds, alert.kind);
         entry.first_seen = entry.first_seen.min(alert.first_seen);
         entry.last_seen = entry.last_seen.max(alert.last_seen);
         entry.tier = tier_for(entry.score, entry.allowlisted);
-        let snapshot = entry.clone();
-
-        self.tracked_alerts.insert(
-            alert.id.clone(),
-            TrackedAlert {
-                count: alert.event_count,
-                touched: sequence,
-            },
-        );
-        self.evict_tracked_alerts_if_needed();
 
         let event = IpReputationEvent {
             id: 0,
@@ -169,20 +219,72 @@ impl ReputationStore {
             score_delta,
             timestamp: alert.last_seen,
         };
-        Some((snapshot, event))
+        Some(ReputationUpdate {
+            entry,
+            event,
+            alert_id: alert.id.clone(),
+            event_count: alert.event_count,
+            touched,
+            evicted_ip,
+        })
     }
 
-    fn evict_tracked_alerts_if_needed(&mut self) {
-        if self.tracked_alerts.len() <= MAX_TRACKED_ALERTS {
-            return;
+    /// Publica um update já confirmado pelo armazenamento.
+    pub fn apply_update(&mut self, update: ReputationUpdate) {
+        if let Some(ip) = &update.evicted_ip {
+            self.entries.remove(ip);
         }
-        let oldest = self
-            .tracked_alerts
-            .iter()
-            .min_by_key(|(_, tracked)| tracked.touched)
-            .map(|(id, _)| id.clone());
-        if let Some(id) = oldest {
-            self.tracked_alerts.remove(&id);
+        self.entries.insert(update.entry.ip.clone(), update.entry);
+        self.sequence = self.sequence.max(update.touched);
+        self.tracked_alerts.insert(
+            update.alert_id,
+            TrackedAlert {
+                count: update.event_count,
+                touched: update.touched,
+            },
+        );
+        self.trim_tracked_alerts();
+    }
+
+    /// Registra um alerta em memória (atalho de `prepare_alert` + `apply_update`).
+    #[cfg(test)]
+    pub fn record_alert(
+        &mut self,
+        alert: &SecurityAlert,
+    ) -> Option<(IpReputationEntry, IpReputationEvent)> {
+        let update = self.prepare_alert(alert)?;
+        let out = (update.entry.clone(), update.event.clone());
+        self.apply_update(update);
+        Some(out)
+    }
+
+    /// Escolhe a entrada não allowlisted de menor `(score, last_seen, ip)`.
+    fn eviction_victim(&self) -> Option<String> {
+        self.entries
+            .values()
+            .filter(|entry| !entry.allowlisted)
+            .min_by(|a, b| {
+                a.score
+                    .cmp(&b.score)
+                    .then_with(|| a.last_seen.cmp(&b.last_seen))
+                    .then_with(|| a.ip.cmp(&b.ip))
+            })
+            .map(|entry| entry.ip.clone())
+    }
+
+    fn trim_tracked_alerts(&mut self) {
+        while self.tracked_alerts.len() > MAX_TRACKED_ALERTS {
+            let oldest = self
+                .tracked_alerts
+                .iter()
+                .min_by_key(|(_, tracked)| tracked.touched)
+                .map(|(id, _)| id.clone());
+            match oldest {
+                Some(id) => {
+                    self.tracked_alerts.remove(&id);
+                }
+                None => break,
+            }
         }
     }
 
@@ -192,6 +294,9 @@ impl ReputationStore {
         tier: Option<IpReputationTier>,
         limit: Option<usize>,
     ) -> Vec<IpReputationEntry> {
+        if limit == Some(0) {
+            return Vec::new();
+        }
         let mut out: Vec<IpReputationEntry> = self
             .entries
             .values()
@@ -218,16 +323,16 @@ impl ReputationStore {
         self.entries.get(&normalized).cloned()
     }
 
-    /// Marca ou desmarca o IP da allowlist. Cria entrada `Clean` com score 0 se o IP
-    /// ainda não existir. `last_seen` não é alterado. Em `notes`, `None` preserva as notas
-    /// existentes e `Some("")` (após trim) as remove.
-    pub fn set_allowlist(
-        &mut self,
+    /// Calcula a alteração de allowlist sem publicá-la. Retorna a entrada resultante e o IP
+    /// que deve ser despejado se a inserção de um IP novo ocupar o último espaço.
+    /// Em `notes`, `None` preserva as notas existentes e `Some("")` (após trim) as remove.
+    pub fn preview_allowlist(
+        &self,
         ip: &str,
         allowlisted: bool,
         notes: Option<String>,
         now: DateTime<Utc>,
-    ) -> Result<IpReputationEntry, String> {
+    ) -> Result<(IpReputationEntry, Option<String>), String> {
         let trimmed = ip.trim();
         if trimmed.is_empty() {
             return Err("IP vazio".into());
@@ -235,21 +340,19 @@ impl ReputationStore {
         let normalized = normalize_source(Some(trimmed))
             .ok_or_else(|| format!("IP inválido ou não suportado: {trimmed}"))?;
 
-        let entry = self
-            .entries
-            .entry(normalized.clone())
-            .or_insert_with(|| IpReputationEntry {
-                ip: normalized,
-                score: 0,
-                tier: IpReputationTier::Clean,
-                total_alerts: 0,
-                distinct_devices: Vec::new(),
-                recent_kinds: Vec::new(),
-                first_seen: now,
-                last_seen: now,
-                allowlisted: false,
-                notes: None,
-            });
+        let (mut entry, evicted_ip) = match self.entries.get(&normalized) {
+            Some(existing) => (existing.clone(), None),
+            None => {
+                let evicted_ip = if self.entries.len() >= self.max_entries {
+                    Some(self.eviction_victim().ok_or_else(|| {
+                        "mapa de reputação cheio apenas com IPs em allowlist".to_string()
+                    })?)
+                } else {
+                    None
+                };
+                (blank_entry(normalized, now, now), evicted_ip)
+            }
+        };
         entry.allowlisted = allowlisted;
         if let Some(notes) = notes {
             let trimmed_notes = notes.trim();
@@ -260,7 +363,35 @@ impl ReputationStore {
             };
         }
         entry.tier = tier_for(entry.score, allowlisted);
-        Ok(entry.clone())
+        Ok((entry, evicted_ip))
+    }
+
+    /// Publica uma alteração de allowlist já confirmada pelo armazenamento.
+    pub fn commit_entry(&mut self, entry: IpReputationEntry, evicted_ip: Option<String>) {
+        if let Some(ip) = evicted_ip {
+            self.entries.remove(&ip);
+        }
+        self.entries.insert(entry.ip.clone(), entry);
+    }
+
+    /// Atalho de `preview_allowlist` + `commit_entry`, usado apenas nos testes do motor.
+    #[cfg(test)]
+    pub fn set_allowlist(
+        &mut self,
+        ip: &str,
+        allowlisted: bool,
+        notes: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<IpReputationEntry, String> {
+        let (entry, evicted_ip) = self.preview_allowlist(ip, allowlisted, notes, now)?;
+        self.commit_entry(entry.clone(), evicted_ip);
+        Ok(entry)
+    }
+
+    /// Snapshot do mapa de deduplicação para persistência e testes.
+    #[cfg(test)]
+    pub fn tracked_count(&self) -> usize {
+        self.tracked_alerts.len()
     }
 }
 
@@ -456,6 +587,31 @@ mod tests {
     }
 
     #[test]
+    fn distinct_devices_are_capped_and_bonus_only_when_added() {
+        let mut store = ReputationStore::default();
+        let ip = "192.0.2.51";
+        let mut last = None;
+        for idx in 0..(MAX_DISTINCT_DEVICES + 20) {
+            let a = alert(
+                &format!("dev-alert-{idx}"),
+                &format!("dev-{idx}"),
+                Some(ip),
+                AlertSeverity::Low,
+                AlertKind::PortScan,
+                1,
+            );
+            last = store.record_alert(&a);
+        }
+        let (entry, ev) = last.unwrap();
+        assert_eq!(entry.distinct_devices.len(), MAX_DISTINCT_DEVICES);
+        // Após lotar a lista, dispositivos novos não entram e não recebem bônus.
+        assert_eq!(ev.score_delta, 5);
+        assert!(!entry
+            .distinct_devices
+            .contains(&format!("dev-{}", MAX_DISTINCT_DEVICES + 19)));
+    }
+
+    #[test]
     fn dedup_on_alert_id_and_event_count() {
         let mut store = ReputationStore::default();
         let ip = "198.51.100.30";
@@ -499,15 +655,85 @@ mod tests {
     }
 
     #[test]
+    fn prepare_does_not_mutate_until_applied() {
+        let mut store = ReputationStore::default();
+        let a = simple("p-1", "198.51.100.35", AlertSeverity::High);
+        let update = store.prepare_alert(&a).unwrap();
+        assert_eq!(update.touched, 1);
+        assert!(store.get("198.51.100.35").is_none());
+        assert_eq!(store.tracked_count(), 0);
+        // Sem aplicar, o mesmo alerta continua novo.
+        assert!(store.prepare_alert(&a).is_some());
+        store.apply_update(update);
+        assert_eq!(store.get("198.51.100.35").unwrap().score, 30);
+        assert!(store.prepare_alert(&a).is_none());
+    }
+
+    #[test]
     fn dedup_map_is_bounded() {
         let mut store = ReputationStore::default();
         for idx in 0..(MAX_TRACKED_ALERTS + 5) {
             let a = simple(&format!("id-{idx}"), "198.51.100.40", AlertSeverity::Low);
             store.record_alert(&a);
         }
-        assert_eq!(store.tracked_alerts.len(), MAX_TRACKED_ALERTS);
+        assert_eq!(store.tracked_count(), MAX_TRACKED_ALERTS);
         // O alerta mais antigo foi removido e uma reemissão volta a contar.
         assert!(!store.tracked_alerts.contains_key("id-0"));
+    }
+
+    #[test]
+    fn eviction_removes_lowest_unprotected_entry() {
+        let mut store = ReputationStore::with_max_entries(2);
+        store.record_alert(&simple("e-1", "198.51.100.61", AlertSeverity::Low));
+        store.record_alert(&simple("e-2", "198.51.100.62", AlertSeverity::High));
+
+        // Cheio: IP novo despeja a entrada não allowlisted de menor score.
+        let (_, ev) = store
+            .record_alert(&simple("e-3", "198.51.100.63", AlertSeverity::Critical))
+            .unwrap();
+        assert_eq!(ev.ip, "198.51.100.63");
+        assert!(store.get("198.51.100.61").is_none());
+        assert!(store.get("198.51.100.62").is_some());
+        assert!(store.get("198.51.100.63").is_some());
+
+        // Allowlisted é protegido: o próximo despejo atinge a entrada não allowlisted.
+        store
+            .set_allowlist("198.51.100.62", true, None, Utc::now())
+            .unwrap();
+        store.record_alert(&simple("e-4", "198.51.100.64", AlertSeverity::Medium));
+        assert!(store.get("198.51.100.62").is_some());
+        assert!(store.get("198.51.100.63").is_none());
+        assert!(store.get("198.51.100.64").is_some());
+    }
+
+    #[test]
+    fn full_store_of_allowlisted_entries_rejects_new_ips() {
+        let mut store = ReputationStore::with_max_entries(2);
+        store
+            .set_allowlist("198.51.100.71", true, None, Utc::now())
+            .unwrap();
+        store
+            .set_allowlist("198.51.100.72", true, None, Utc::now())
+            .unwrap();
+
+        assert!(store
+            .record_alert(&simple("f-1", "198.51.100.73", AlertSeverity::Critical))
+            .is_none());
+        assert!(store.get("198.51.100.73").is_none());
+        let err = store
+            .set_allowlist("198.51.100.74", true, None, Utc::now())
+            .unwrap_err();
+        assert!(err.contains("allowlist"), "{err}");
+        assert!(store.get("198.51.100.71").is_some());
+        assert!(store.get("198.51.100.72").is_some());
+    }
+
+    #[test]
+    fn list_with_zero_limit_is_empty() {
+        let mut store = ReputationStore::default();
+        store.record_alert(&simple("z-1", "198.51.100.80", AlertSeverity::Critical));
+        assert!(store.list(None, Some(0)).is_empty());
+        assert_eq!(store.list(None, None).len(), 1);
     }
 
     #[test]
@@ -584,7 +810,7 @@ mod tests {
     }
 
     #[test]
-    fn from_entries_restores_state() {
+    fn from_persisted_restores_entries_and_dedup_sequence() {
         let now = Utc::now();
         let entry = IpReputationEntry {
             ip: "203.0.113.77".into(),
@@ -598,7 +824,13 @@ mod tests {
             allowlisted: false,
             notes: None,
         };
-        let store = ReputationStore::from_entries(vec![entry.clone()]);
+        let mut store =
+            ReputationStore::from_persisted(vec![entry.clone()], vec![("old-alert".into(), 3, 7)]);
         assert_eq!(store.get("203.0.113.77"), Some(entry));
+        assert_eq!(store.sequence, 7);
+        // Alerta já contado antes do restart não soma de novo.
+        let mut old = simple("old-alert", "203.0.113.77", AlertSeverity::Critical);
+        old.event_count = 3;
+        assert!(store.record_alert(&old).is_none());
     }
 }
