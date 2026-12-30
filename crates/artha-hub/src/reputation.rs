@@ -142,15 +142,46 @@ impl ReputationStore {
     /// Restaura o motor a partir do estado persistido: entradas e mapa de deduplicação
     /// `(alert_id, event_count, touched)`. A sequência continua a partir do maior `touched`.
     pub fn from_persisted(entries: Vec<IpReputationEntry>, dedup: Vec<(String, u64, u64)>) -> Self {
+        Self::restore(entries, dedup, MAX_REPUTATION_ENTRIES)
+    }
+
+    /// Restauração com limite de entradas customizado, usada nos testes de despejo.
+    #[cfg(test)]
+    pub fn from_persisted_with_max(
+        entries: Vec<IpReputationEntry>,
+        dedup: Vec<(String, u64, u64)>,
+        max_entries: usize,
+    ) -> Self {
+        Self::restore(entries, dedup, max_entries)
+    }
+
+    /// Monta o motor respeitando os limites: trunca vetores por entrada e, se houver mais
+    /// entradas que `max_entries`, despeja as não allowlisted de menor score. Entradas
+    /// allowlisted nunca são despejadas.
+    fn restore(
+        entries: Vec<IpReputationEntry>,
+        dedup: Vec<(String, u64, u64)>,
+        max_entries: usize,
+    ) -> Self {
         let mut store = Self {
-            entries: entries
-                .into_iter()
-                .map(|entry| (entry.ip.clone(), entry))
-                .collect(),
+            max_entries,
             ..Self::default()
         };
+        for mut entry in entries {
+            entry.distinct_devices.truncate(MAX_DISTINCT_DEVICES);
+            entry.recent_kinds.truncate(MAX_RECENT_KINDS);
+            store.entries.insert(entry.ip.clone(), entry);
+        }
+        while store.entries.len() > store.max_entries {
+            match store.eviction_victim() {
+                Some(ip) => {
+                    store.entries.remove(&ip);
+                }
+                None => break,
+            }
+        }
         for (alert_id, count, touched) in dedup {
-            store.sequence = store.sequence.max(touched);
+            store.sequence = store.sequence.max(touched.min(i64::MAX as u64));
             store
                 .tracked_alerts
                 .insert(alert_id, TrackedAlert { count, touched });
@@ -178,7 +209,7 @@ impl ReputationStore {
             return None;
         }
         let new_occurrences = alert.event_count - last_count;
-        let touched = self.sequence + 1;
+        let touched = self.sequence.saturating_add(1).min(i64::MAX as u64);
 
         let existing = self.entries.get(&ip);
         let evicted_ip = if existing.is_none() && self.entries.len() >= self.max_entries {
@@ -235,7 +266,7 @@ impl ReputationStore {
             self.entries.remove(ip);
         }
         self.entries.insert(update.entry.ip.clone(), update.entry);
-        self.sequence = self.sequence.max(update.touched);
+        self.sequence = self.sequence.max(update.touched.min(i64::MAX as u64));
         self.tracked_alerts.insert(
             update.alert_id,
             TrackedAlert {
@@ -832,5 +863,58 @@ mod tests {
         let mut old = simple("old-alert", "203.0.113.77", AlertSeverity::Critical);
         old.event_count = 3;
         assert!(store.record_alert(&old).is_none());
+    }
+
+    fn persisted_entry(ip: &str, score: u32, allowlisted: bool) -> IpReputationEntry {
+        let now = Utc::now();
+        IpReputationEntry {
+            ip: ip.into(),
+            score,
+            tier: tier_for(score, allowlisted),
+            total_alerts: 1,
+            distinct_devices: (0..(MAX_DISTINCT_DEVICES + 50))
+                .map(|i| format!("dev-{i}"))
+                .collect(),
+            recent_kinds: vec![AlertKind::PortScan; MAX_RECENT_KINDS + 5],
+            first_seen: now,
+            last_seen: now,
+            allowlisted,
+            notes: None,
+        }
+    }
+
+    #[test]
+    fn from_persisted_with_max_truncates_and_evicts_unprotected_entries() {
+        let entries = vec![
+            persisted_entry("198.51.100.101", 5, false),
+            persisted_entry("198.51.100.102", 10, false),
+            persisted_entry("198.51.100.103", 20, false),
+            persisted_entry("198.51.100.104", 1, true),
+            persisted_entry("198.51.100.105", 2, true),
+        ];
+        let store = ReputationStore::from_persisted_with_max(entries, Vec::new(), 3);
+
+        let kept: Vec<String> = store.list(None, None).into_iter().map(|e| e.ip).collect();
+        assert_eq!(kept.len(), 3);
+        // Os dois de menor score não allowlisted saíram; os allowlisted ficaram.
+        assert!(store.get("198.51.100.101").is_none());
+        assert!(store.get("198.51.100.102").is_none());
+        assert!(store.get("198.51.100.103").is_some());
+        assert!(store.get("198.51.100.104").is_some());
+        assert!(store.get("198.51.100.105").is_some());
+
+        let survivor = store.get("198.51.100.103").unwrap();
+        assert_eq!(survivor.distinct_devices.len(), MAX_DISTINCT_DEVICES);
+        assert_eq!(survivor.recent_kinds.len(), MAX_RECENT_KINDS);
+    }
+
+    #[test]
+    fn from_persisted_with_max_stops_when_only_allowlisted_remain() {
+        let entries = vec![
+            persisted_entry("198.51.100.111", 1, true),
+            persisted_entry("198.51.100.112", 2, true),
+        ];
+        let store = ReputationStore::from_persisted_with_max(entries, Vec::new(), 1);
+        assert_eq!(store.list(None, None).len(), 2);
     }
 }

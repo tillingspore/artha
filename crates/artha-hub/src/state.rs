@@ -14,7 +14,7 @@ use artha_common::{
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use tokio::sync::broadcast;
 use tracing::warn;
 
@@ -36,7 +36,7 @@ pub struct AppState {
     reputation: Mutex<ReputationStore>,
     /// Um lock por dispositivo: serializa `process_telemetry` do mesmo device para que a
     /// ordem de `event_count` entre lotes concorrentes não quebre a deduplicação.
-    device_telemetry_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    device_telemetry_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     active_sessions: RwLock<HashMap<String, u64>>,
     next_session_id: AtomicU64,
 }
@@ -199,16 +199,20 @@ impl AppState {
         self.broadcast_stats();
     }
 
+    /// Obtém o lock do dispositivo. O mapa guarda `Weak`, então a entrada some quando nenhum
+    /// lote a está usando; entradas mortas são podadas ao criar uma nova.
     fn device_telemetry_lock(&self, device_id: &str) -> Arc<Mutex<()>> {
         let mut locks = self
             .device_telemetry_locks
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        Arc::clone(
-            locks
-                .entry(device_id.to_string())
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
-        )
+        if let Some(live) = locks.get(device_id).and_then(Weak::upgrade) {
+            return live;
+        }
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(device_id.to_string(), Arc::downgrade(&lock));
+        lock
     }
 
     pub fn process_telemetry(self: &Arc<Self>, batch: TelemetryBatch) {
@@ -836,5 +840,33 @@ mod tests {
         let actual = detail_entry(&concurrent, "203.0.113.9").unwrap();
         assert_eq!(actual.score, expected.score);
         assert_eq!(actual.total_alerts, expected.total_alerts);
+    }
+
+    #[test]
+    fn device_lock_map_does_not_accumulate_dead_entries() {
+        let state = new_state(Storage::open_in_memory().unwrap());
+        for idx in 0..20 {
+            let device_id = format!("rep-disposable-{idx}");
+            state.register_device(device(&device_id));
+            state.process_telemetry(port_scan_batch(&device_id));
+        }
+        let len = state
+            .device_telemetry_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        assert!(len <= 1, "dead device locks kept: {len}");
+
+        // Um lock vivo é mantido no mapa e some quando solto.
+        let held = state.device_telemetry_lock("rep-held");
+        assert_eq!(
+            state
+                .device_telemetry_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            1
+        );
+        drop(held);
     }
 }
