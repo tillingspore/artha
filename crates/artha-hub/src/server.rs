@@ -1,5 +1,5 @@
 use crate::reputation::normalize_source_ip;
-use crate::state::AppState;
+use crate::state::{AppState, SetAllowlistError};
 use artha_common::classifier::normalize_ip_str;
 use artha_common::{AgentMessage, AlertSeverity, IpReputationTier, IpScope, ProcessCategory};
 use axum::extract::rejection::{JsonRejection, PathRejection};
@@ -400,11 +400,19 @@ async fn reputation_allowlist_handler(
     };
     match state.set_ip_allowlist(&normalized, body.allowlisted, body.notes) {
         Ok(entry) => (StatusCode::OK, Json(entry)).into_response(),
-        Err(message) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": message })),
-        )
-            .into_response(),
+        Err(error) => match error {
+            SetAllowlistError::Invalid(message) => {
+                (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response()
+            }
+            SetAllowlistError::CapacityFull(message) => {
+                (StatusCode::CONFLICT, Json(json!({ "error": message }))).into_response()
+            }
+            SetAllowlistError::Storage(message) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": message })),
+            )
+                .into_response(),
+        },
     }
 }
 
@@ -1462,6 +1470,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reputation_allowlist_reports_conflict_and_storage_failure() {
+        let state = AppState::new(
+            Storage::open_in_memory().unwrap(),
+            None,
+            "/nonexistent/web/dist".into(),
+            false,
+            Arc::new(artha_common::ThreatIntelDb::empty()),
+            false,
+        );
+        state.set_reputation_store_for_test(1);
+        state
+            .set_ip_allowlist("198.51.100.121", true, None)
+            .unwrap();
+        let router = build_router(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let json_headers = [("Content-Type", "application/json")];
+
+        let (status, _, _) = raw_http_with_body(
+            addr,
+            "POST",
+            "/api/reputation/198.51.100.122/allowlist",
+            &json_headers,
+            r#"{"allowlisted":true}"#,
+        )
+        .await;
+        assert_eq!(status, 409);
+
+        state
+            .storage
+            .execute_sql_for_test("DROP TABLE ip_reputation")
+            .unwrap();
+        let (status, _, _) = raw_http_with_body(
+            addr,
+            "POST",
+            "/api/reputation/198.51.100.121/allowlist",
+            &json_headers,
+            r#"{"allowlisted":false}"#,
+        )
+        .await;
+        assert_eq!(status, 500);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn reputation_allowlist_preflight_has_cors_headers() {
+        let state = AppState::new(
+            Storage::open_in_memory().unwrap(),
+            None,
+            "/nonexistent/web/dist".into(),
+            false,
+            Arc::new(artha_common::ThreatIntelDb::empty()),
+            false,
+        );
+        let router = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let (status, headers, _) = raw_http(
+            addr,
+            "OPTIONS",
+            "/api/reputation/198.51.100.1/allowlist",
+            &[
+                ("Origin", "http://localhost:5173"),
+                ("Access-Control-Request-Method", "POST"),
+                (
+                    "Access-Control-Request-Headers",
+                    "authorization, content-type",
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(status, 200);
+        let headers = headers.to_lowercase();
+        assert!(headers.contains("access-control-allow-origin: http://localhost:5173"));
+        assert!(headers.contains("access-control-allow-headers"));
+        assert!(headers.contains("authorization"));
+        assert!(headers.contains("content-type"));
+        server_task.abort();
+    }
+
+    #[tokio::test]
     async fn reputation_api_lists_details_and_allowlist_persists() {
         use serde_json::Value;
 
@@ -1763,6 +1859,60 @@ mod tests {
         assert_eq!(status, 200);
         let health: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(health["cloudflare_only"], true);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn reputation_routes_enforce_cloudflare_only() {
+        use crate::cloudflare::CloudflarePolicy;
+
+        let state = AppState::new_with_cloudflare(
+            Storage::open_in_memory().unwrap(),
+            Some("test-token".into()),
+            "/nonexistent/web/dist".into(),
+            false,
+            Arc::new(artha_common::ThreatIntelDb::empty()),
+            false,
+            CloudflarePolicy {
+                enabled: true,
+                bypass_localhost: false,
+                trusted_proxies: vec![("127.0.0.1".parse().unwrap(), 32)],
+                ..Default::default()
+            },
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build_router(state).into_make_service_with_connect_info::<SocketAddr>();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        assert_eq!(raw_http(addr, "GET", "/api/reputation", &[]).await.0, 403);
+        assert_eq!(
+            raw_http(
+                addr,
+                "GET",
+                "/api/reputation",
+                &[
+                    ("CF-Connecting-IP", "198.51.100.50"),
+                    ("CF-Ray", "test-ray"),
+                ],
+            )
+            .await
+            .0,
+            401
+        );
+        let (status, _, body) = raw_http(
+            addr,
+            "GET",
+            "/api/reputation",
+            &[
+                ("CF-Connecting-IP", "198.51.100.50"),
+                ("CF-Ray", "test-ray"),
+                ("Authorization", "Bearer test-token"),
+            ],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(serde_json::from_str::<serde_json::Value>(&body).is_ok());
         server.abort();
     }
 

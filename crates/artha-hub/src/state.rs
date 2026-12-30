@@ -2,7 +2,9 @@ use crate::cloudflare::CloudflarePolicy;
 use crate::enrichment::RdnsCache;
 use crate::lan_map::{CrossNodeArpConflict, LanMapStore};
 use crate::notifier::DesktopNotifier;
-use crate::reputation::{ReputationStore, MAX_TRACKED_ALERTS};
+use crate::reputation::{
+    AllowlistPreviewError, ReputationStore, MAX_REPUTATION_ENTRIES, MAX_TRACKED_ALERTS,
+};
 use crate::storage::{Storage, MAX_IP_REPUTATION_EVENTS};
 use artha_common::detector::DeviceEngine;
 use artha_common::ThreatIntelDb;
@@ -19,6 +21,37 @@ use tokio::sync::broadcast;
 use tracing::warn;
 
 const MAX_IN_MEMORY_ALERTS: usize = 500;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetAllowlistError {
+    Invalid(String),
+    CapacityFull(String),
+    Storage(String),
+}
+
+fn reconcile_persisted_reputation(storage: &Storage, max_entries: usize) -> ReputationStore {
+    let reputation_entries = storage.load_ip_reputations().unwrap_or_else(|e| {
+        warn!("Falha ao carregar reputação de IPs: {e}");
+        Vec::new()
+    });
+    let reputation_dedup = storage.load_ip_reputation_dedup().unwrap_or_else(|e| {
+        warn!("Falha ao carregar deduplicação de reputação: {e}");
+        Vec::new()
+    });
+
+    let (reputation, evicted_ips) = ReputationStore::from_persisted_with_max_and_evictions(
+        reputation_entries,
+        reputation_dedup,
+        max_entries,
+    );
+
+    if !evicted_ips.is_empty() {
+        if let Err(error) = storage.delete_evicted_ips(&evicted_ips) {
+            warn!("Falha ao apagar IPs despejados da reputação persistida: {error}");
+        }
+    }
+    reputation
+}
 
 pub struct AppState {
     pub storage: Arc<Storage>,
@@ -88,15 +121,7 @@ impl AppState {
         for a in loaded_alerts {
             alerts_map.insert(a.id.clone(), a);
         }
-        let reputation_entries = storage.load_ip_reputations().unwrap_or_else(|e| {
-            warn!("Falha ao carregar reputação de IPs: {e}");
-            Vec::new()
-        });
-        let reputation_dedup = storage.load_ip_reputation_dedup().unwrap_or_else(|e| {
-            warn!("Falha ao carregar deduplicação de reputação: {e}");
-            Vec::new()
-        });
-        let reputation = ReputationStore::from_persisted(reputation_entries, reputation_dedup);
+        let reputation = reconcile_persisted_reputation(&storage, MAX_REPUTATION_ENTRIES);
 
         Arc::new(Self {
             storage: Arc::new(storage),
@@ -435,14 +460,29 @@ impl AppState {
         ip: &str,
         allowlisted: bool,
         notes: Option<String>,
-    ) -> Result<IpReputationEntry, String> {
+    ) -> Result<IpReputationEntry, SetAllowlistError> {
         let mut store = self.reputation.lock().unwrap_or_else(|e| e.into_inner());
-        let (entry, evicted_ip) = store.preview_allowlist(ip, allowlisted, notes, Utc::now())?;
+        let (entry, evicted_ip) = store
+            .preview_allowlist(ip, allowlisted, notes, Utc::now())
+            .map_err(|error| match error {
+                AllowlistPreviewError::InvalidIp(message) => SetAllowlistError::Invalid(message),
+                AllowlistPreviewError::CapacityFull(message) => {
+                    SetAllowlistError::CapacityFull(message)
+                }
+            })?;
         self.storage
             .upsert_ip_reputation_with_eviction(&entry, evicted_ip.as_deref())
-            .map_err(|e| format!("falha ao persistir reputação: {e}"))?;
+            .map_err(|e| {
+                SetAllowlistError::Storage(format!("falha ao persistir reputação: {e}"))
+            })?;
         store.commit_entry(entry.clone(), evicted_ip);
         Ok(entry)
+    }
+
+    #[cfg(test)]
+    pub fn set_reputation_store_for_test(&self, max_entries: usize) {
+        let mut store = self.reputation.lock().unwrap_or_else(|e| e.into_inner());
+        *store = ReputationStore::with_max_entries(max_entries);
     }
 
     fn apply_rdns_update(&self, ip: &str, rdns: String) {
@@ -641,6 +681,63 @@ mod tests {
             Arc::new(ThreatIntelDb::empty()),
             false,
         )
+    }
+
+    #[test]
+    fn reconcile_persisted_reputation_evicts_and_deletes_unprotected_entries() {
+        let storage = Storage::open_in_memory().unwrap();
+        let now = Utc::now();
+        let ips = [
+            ("198.51.100.111", false),
+            ("198.51.100.112", false),
+            ("198.51.100.113", true),
+            ("198.51.100.114", true),
+        ];
+        for (index, (ip, allowlisted)) in ips.iter().enumerate() {
+            let entry = IpReputationEntry {
+                ip: (*ip).into(),
+                score: index as u32 + 1,
+                tier: if *allowlisted {
+                    IpReputationTier::Clean
+                } else {
+                    IpReputationTier::Observed
+                },
+                total_alerts: 1,
+                distinct_devices: vec!["dev-reconcile".into()],
+                recent_kinds: vec![AlertKind::PortScan],
+                first_seen: now,
+                last_seen: now,
+                allowlisted: *allowlisted,
+                notes: None,
+            };
+            storage
+                .upsert_ip_reputation_with_eviction(&entry, None)
+                .unwrap();
+            storage
+                .execute_sql_for_test(&format!(
+                    "INSERT INTO ip_reputation_events (ip, device_id, alert_id, kind, severity, score_delta, timestamp)
+                     VALUES ('{ip}', 'dev-reconcile', 'alert-{index}', '\"port_scan\"', '\"low\"', 1, '{}')",
+                    now.to_rfc3339()
+                ))
+                .unwrap();
+        }
+
+        let reconciled = reconcile_persisted_reputation(&storage, 2);
+        assert!(reconciled.get("198.51.100.111").is_none());
+        assert!(reconciled.get("198.51.100.112").is_none());
+        assert!(reconciled.get("198.51.100.113").is_some());
+        assert!(reconciled.get("198.51.100.114").is_some());
+
+        let stored = storage.load_ip_reputations().unwrap();
+        assert_eq!(stored.len(), 2);
+        assert!(stored.iter().all(|entry| entry.allowlisted));
+        let reloaded = reconcile_persisted_reputation(&storage, 2);
+        assert!(reloaded.get("198.51.100.111").is_none());
+        assert!(reloaded.get("198.51.100.112").is_none());
+        for ip in ["198.51.100.111", "198.51.100.112"] {
+            let events = storage.list_ip_reputation_events(ip, 10).unwrap();
+            assert!(events.is_empty());
+        }
     }
 
     fn rep_alert(id: &str, ip: &str, severity: AlertSeverity, event_count: u64) -> SecurityAlert {
