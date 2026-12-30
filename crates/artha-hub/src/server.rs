@@ -1,8 +1,11 @@
+use crate::reputation::normalize_source_ip;
 use crate::state::AppState;
-use artha_common::{AgentMessage, AlertSeverity, IpScope, ProcessCategory};
+use artha_common::classifier::normalize_ip_str;
+use artha_common::{AgentMessage, AlertSeverity, IpReputationTier, IpScope, ProcessCategory};
+use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Path, Query, Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -10,7 +13,7 @@ use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tower_http::cors::{AllowOrigin, CorsLayer};
@@ -72,6 +75,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/alerts/{id}/ack", post(ack_alert_handler))
         .route("/api/stats", get(stats_handler))
         .route("/api/history/connections", get(history_handler))
+        .route("/api/reputation", get(reputation_list_handler))
+        .route("/api/reputation/{ip}", get(reputation_detail_handler))
+        .route(
+            "/api/reputation/{ip}/allowlist",
+            post(reputation_allowlist_handler),
+        )
         .route("/ws/agent", get(ws_agent_handler))
         .route("/ws/dashboard", get(ws_dashboard_handler));
 
@@ -90,7 +99,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             HeaderValue::from_static("http://localhost:5173"),
         ]))
         .allow_methods([Method::GET, Method::POST])
-        .allow_headers([header::AUTHORIZATION]);
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]);
 
     app.layer(cors)
         .layer(middleware::from_fn_with_state(
@@ -283,6 +292,120 @@ async fn history_handler(
         .load_connection_history(q.device_id.as_deref(), limit)
         .unwrap_or_default();
     Json(entries).into_response()
+}
+
+#[derive(Deserialize)]
+struct ReputationQuery {
+    tier: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct AllowlistBody {
+    allowlisted: bool,
+    notes: Option<String>,
+}
+
+fn bad_request(message: &str) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response()
+}
+
+/// Token da query lido com `TokenQuery`, que ignora os demais parâmetros. Assim um
+/// `limit` inválido não impede a autenticação por `?token=`.
+fn token_from_uri(uri: &Uri) -> Option<String> {
+    Query::<TokenQuery>::try_from_uri(uri)
+        .ok()
+        .and_then(|Query(q)| q.token)
+}
+
+// Em todas as rotas de reputação a autenticação vem primeiro. Extratores falíveis
+// (`Path`, `Query`, `Json`) são recebidos como `Result` e tratados só depois de `check_auth`.
+
+async fn reputation_list_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if !check_auth(&state, &headers, token_from_uri(&uri).as_deref()) {
+        return unauthorized_response();
+    }
+    let Ok(Query(q)) = Query::<ReputationQuery>::try_from_uri(&uri) else {
+        return bad_request("parâmetros inválidos");
+    };
+    let tier = match q.tier.as_deref() {
+        None => None,
+        Some(raw) => match IpReputationTier::parse(raw) {
+            Some(tier) => Some(tier),
+            None => return bad_request("tier inválido"),
+        },
+    };
+    let limit = q.limit.map(|l| l.min(1000));
+    Json(state.reputation_list(tier, limit)).into_response()
+}
+
+async fn reputation_detail_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    uri: Uri,
+    path: Result<Path<String>, PathRejection>,
+) -> Response {
+    if !check_auth(&state, &headers, token_from_uri(&uri).as_deref()) {
+        return unauthorized_response();
+    }
+    let Ok(Path(ip)) = path else {
+        return bad_request("IP inválido");
+    };
+    let normalized = normalize_ip_str(ip.trim());
+    if normalized.parse::<IpAddr>().is_err() {
+        return bad_request("IP inválido");
+    }
+    match state.reputation_detail(&normalized, 100) {
+        Ok(Some((entry, events))) => {
+            Json(json!({ "entry": entry, "events": events })).into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "IP sem reputação registrada", "ip": normalized })),
+        )
+            .into_response(),
+        Err(message) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": message })),
+        )
+            .into_response(),
+    }
+}
+
+/// O corpo é o último argumento e chega como `Result`, para que a autenticação responda
+/// antes de qualquer erro de JSON.
+async fn reputation_allowlist_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    uri: Uri,
+    path: Result<Path<String>, PathRejection>,
+    body: Result<Json<AllowlistBody>, JsonRejection>,
+) -> Response {
+    if !check_auth(&state, &headers, token_from_uri(&uri).as_deref()) {
+        return unauthorized_response();
+    }
+    let Ok(Path(ip)) = path else {
+        return bad_request("IP inválido");
+    };
+    let Some(normalized) = normalize_source_ip(&ip) else {
+        return bad_request("IP inválido ou não suportado");
+    };
+    let Json(body) = match body {
+        Ok(body) => body,
+        Err(rejection) => return bad_request(&rejection.body_text()),
+    };
+    match state.set_ip_allowlist(&normalized, body.allowlisted, body.notes) {
+        Ok(entry) => (StatusCode::OK, Json(entry)).into_response(),
+        Err(message) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": message })),
+        )
+            .into_response(),
+    }
 }
 
 async fn ws_agent_handler(
@@ -1237,15 +1360,27 @@ mod tests {
         path: &str,
         headers: &[(&str, &str)],
     ) -> (u16, String, String) {
+        raw_http_with_body(addr, method, path, headers, "").await
+    }
+
+    async fn raw_http_with_body(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+    ) -> (u16, String, String) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let mut req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: 0\r\n"
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
+            body.len()
         );
         for (k, v) in headers {
             req.push_str(&format!("{k}: {v}\r\n"));
         }
         req.push_str("\r\n");
+        req.push_str(body);
         stream.write_all(req.as_bytes()).await.unwrap();
         let mut raw = Vec::new();
         tokio::time::timeout(
@@ -1268,6 +1403,306 @@ mod tests {
         let head = parts.next().unwrap_or_default().to_string();
         let body = parts.next().unwrap_or_default().to_string();
         (status, head, body)
+    }
+
+    fn seed_port_scan(state: &Arc<AppState>, device_id: &str) {
+        state.register_device(test_device_info(device_id));
+        state.process_telemetry(batch_with_port_scan(device_id));
+    }
+
+    #[tokio::test]
+    async fn reputation_routes_require_token() {
+        let state = AppState::new(
+            Storage::open_in_memory().unwrap(),
+            Some("segredo-teste".into()),
+            "/nonexistent/web/dist".into(),
+            false,
+            Arc::new(artha_common::ThreatIntelDb::empty()),
+            false,
+        );
+        seed_port_scan(&state, "rep-auth");
+        let router = build_router(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let json_headers = [("Content-Type", "application/json")];
+        let (status, _, _) = raw_http(addr, "GET", "/api/reputation", &[]).await;
+        assert_eq!(status, 401);
+        let (status, _, _) = raw_http(addr, "GET", "/api/reputation/203.0.113.9", &[]).await;
+        assert_eq!(status, 401);
+        let (status, _, _) = raw_http_with_body(
+            addr,
+            "POST",
+            "/api/reputation/203.0.113.9/allowlist",
+            &json_headers,
+            r#"{"allowlisted":true}"#,
+        )
+        .await;
+        assert_eq!(status, 401);
+        // Sem corpo algum, a autenticação ainda responde antes do erro de JSON.
+        let (status, _, _) =
+            raw_http(addr, "POST", "/api/reputation/203.0.113.9/allowlist", &[]).await;
+        assert_eq!(status, 401);
+
+        let (status, _, _) =
+            raw_http(addr, "GET", "/api/reputation?token=segredo-teste", &[]).await;
+        assert_eq!(status, 200);
+        let (status, _, _) = raw_http(
+            addr,
+            "GET",
+            "/api/reputation/203.0.113.9",
+            &[("Authorization", "Bearer segredo-teste")],
+        )
+        .await;
+        assert_eq!(status, 200);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn reputation_api_lists_details_and_allowlist_persists() {
+        use serde_json::Value;
+
+        let state = AppState::new(
+            Storage::open_in_memory().unwrap(),
+            None,
+            "/nonexistent/web/dist".into(),
+            false,
+            Arc::new(artha_common::ThreatIntelDb::empty()),
+            false,
+        );
+        seed_port_scan(&state, "rep-pc");
+        let router = build_router(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let json_headers = [("Content-Type", "application/json")];
+
+        // Lista e filtros.
+        let (status, _, body) = raw_http(addr, "GET", "/api/reputation", &[]).await;
+        assert_eq!(status, 200);
+        let list: Value = serde_json::from_str(&body).unwrap();
+        let entries = list.as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["ip"], "203.0.113.9");
+        let tier = entries[0]["tier"].as_str().unwrap().to_string();
+        assert_ne!(tier, "clean");
+
+        let (status, _, body) =
+            raw_http(addr, "GET", &format!("/api/reputation?tier={tier}"), &[]).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            serde_json::from_str::<Value>(&body)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let (status, _, body) = raw_http(addr, "GET", "/api/reputation?tier=clean", &[]).await;
+        assert_eq!(status, 200);
+        assert_eq!(body.trim(), "[]");
+        let (status, _, _) = raw_http(addr, "GET", "/api/reputation?tier=nope", &[]).await;
+        assert_eq!(status, 400);
+
+        // Detalhe: 200, 400 para IP inválido e 404 para IP desconhecido.
+        let (status, _, body) = raw_http(addr, "GET", "/api/reputation/203.0.113.9", &[]).await;
+        assert_eq!(status, 200);
+        let detail: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(detail["entry"]["ip"], "203.0.113.9");
+        let events = detail["events"].as_array().unwrap();
+        assert!(!events.is_empty());
+        assert_eq!(events[0]["ip"], "203.0.113.9");
+        assert_eq!(events[0]["device_id"], "rep-pc");
+        let (status, _, _) = raw_http(addr, "GET", "/api/reputation/not-an-ip", &[]).await;
+        assert_eq!(status, 400);
+        let (status, _, _) = raw_http(addr, "GET", "/api/reputation/198.51.100.99", &[]).await;
+        assert_eq!(status, 404);
+
+        // Allowlist com notas persiste no storage e aparece nas consultas seguintes.
+        let (status, _, body) = raw_http_with_body(
+            addr,
+            "POST",
+            "/api/reputation/203.0.113.9/allowlist",
+            &json_headers,
+            r#"{"allowlisted":true,"notes":"scanner de teste"}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let updated: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(updated["allowlisted"], true);
+        assert_eq!(updated["tier"], "clean");
+        assert_eq!(updated["notes"], "scanner de teste");
+        let persisted = state.storage.load_ip_reputations().unwrap();
+        let stored = persisted.iter().find(|e| e.ip == "203.0.113.9").unwrap();
+        assert!(stored.allowlisted);
+        assert_eq!(stored.notes.as_deref(), Some("scanner de teste"));
+
+        let (status, _, body) = raw_http(addr, "GET", "/api/reputation/203.0.113.9", &[]).await;
+        assert_eq!(status, 200);
+        let detail: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(detail["entry"]["allowlisted"], true);
+        assert_eq!(detail["entry"]["tier"], "clean");
+        assert_eq!(detail["entry"]["notes"], "scanner de teste");
+
+        // Remover da allowlist sem notas preserva as notas e restaura o tier pelo score.
+        let (status, _, body) = raw_http_with_body(
+            addr,
+            "POST",
+            "/api/reputation/203.0.113.9/allowlist",
+            &json_headers,
+            r#"{"allowlisted":false}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let restored: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(restored["allowlisted"], false);
+        assert_eq!(restored["tier"], tier.as_str());
+        assert_eq!(restored["notes"], "scanner de teste");
+
+        // Erros de validação do POST: IP inválido, loopback e JSON malformado.
+        let (status, _, _) = raw_http_with_body(
+            addr,
+            "POST",
+            "/api/reputation/not-an-ip/allowlist",
+            &json_headers,
+            r#"{"allowlisted":true}"#,
+        )
+        .await;
+        assert_eq!(status, 400);
+        let (status, _, _) = raw_http_with_body(
+            addr,
+            "POST",
+            "/api/reputation/127.0.0.1/allowlist",
+            &json_headers,
+            r#"{"allowlisted":true}"#,
+        )
+        .await;
+        assert_eq!(status, 400);
+        let (status, _, _) = raw_http_with_body(
+            addr,
+            "POST",
+            "/api/reputation/203.0.113.9/allowlist",
+            &json_headers,
+            r#"{"allowlisted":"#,
+        )
+        .await;
+        assert_eq!(status, 400);
+
+        // IP novo na allowlist cria entrada limpa com score zero.
+        let (status, _, body) = raw_http_with_body(
+            addr,
+            "POST",
+            "/api/reputation/192.0.2.44/allowlist",
+            &json_headers,
+            r#"{"allowlisted":true}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let fresh: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(fresh["score"], 0);
+        assert_eq!(fresh["tier"], "clean");
+        assert_eq!(fresh["allowlisted"], true);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn reputation_auth_precedes_extractor_errors() {
+        let state = AppState::new(
+            Storage::open_in_memory().unwrap(),
+            Some("segredo-teste".into()),
+            "/nonexistent/web/dist".into(),
+            false,
+            Arc::new(artha_common::ThreatIntelDb::empty()),
+            false,
+        );
+        state.set_ip_allowlist("2001:db8::1", true, None).unwrap();
+        let router = build_router(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let json_headers = [("Content-Type", "application/json")];
+
+        // Sem token, nenhum erro de extrator vaza: sempre 401.
+        let (status, _, _) = raw_http(addr, "GET", "/api/reputation?limit=notanumber", &[]).await;
+        assert_eq!(status, 401);
+        let (status, _, _) = raw_http(addr, "GET", "/api/reputation/%FF", &[]).await;
+        assert_eq!(status, 401);
+        let (status, _, _) = raw_http_with_body(
+            addr,
+            "POST",
+            "/api/reputation/%FF/allowlist",
+            &json_headers,
+            "{bad json",
+        )
+        .await;
+        assert_eq!(status, 401);
+
+        // Com token válido, os erros de parâmetro viram 400.
+        let (status, _, _) = raw_http(
+            addr,
+            "GET",
+            "/api/reputation?limit=notanumber&token=segredo-teste",
+            &[],
+        )
+        .await;
+        assert_eq!(status, 400);
+        let (status, _, _) = raw_http(
+            addr,
+            "GET",
+            "/api/reputation?limit=notanumber",
+            &[("Authorization", "Bearer segredo-teste")],
+        )
+        .await;
+        assert_eq!(status, 400);
+
+        // IPv6 percent-codificado é decodificado e encontrado.
+        let (status, _, body) = raw_http(
+            addr,
+            "GET",
+            "/api/reputation/2001%3Adb8%3A%3A1?token=segredo-teste",
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200);
+        let detail: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(detail["entry"]["ip"], "2001:db8::1");
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn reputation_detail_reports_storage_failure_as_500() {
+        let state = AppState::new(
+            Storage::open_in_memory().unwrap(),
+            None,
+            "/nonexistent/web/dist".into(),
+            false,
+            Arc::new(artha_common::ThreatIntelDb::empty()),
+            false,
+        );
+        seed_port_scan(&state, "rep-r5");
+        state
+            .storage
+            .execute_sql_for_test("DROP TABLE ip_reputation_events")
+            .unwrap();
+        let router = build_router(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let (status, _, body) = raw_http(addr, "GET", "/api/reputation/203.0.113.9", &[]).await;
+        assert_eq!(status, 500);
+        assert!(body.contains("error"));
+        assert!(!body.contains("\"events\""));
+        server_task.abort();
     }
 
     fn test_device_info(id: &str) -> DeviceInfo {

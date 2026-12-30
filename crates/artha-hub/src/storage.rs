@@ -1,15 +1,18 @@
+use crate::reputation::{normalize_source_ip, tier_for};
 use anyhow::Result;
 use artha_common::config::{EnforcementMode, NodeExposure};
 use artha_common::{
     ActiveConnection, AlertKind, AlertSeverity, ConnectionHistoryEntry, DeviceCapabilities,
-    DeviceInfo, SecurityAlert,
+    DeviceInfo, IpReputationEntry, IpReputationEvent, IpReputationTier, SecurityAlert,
 };
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
 use serde::Deserialize;
 use std::sync::Mutex;
+use tracing::warn;
 
 const MAX_CONNECTION_EVENTS: i64 = 10_000;
+pub const MAX_IP_REPUTATION_EVENTS: i64 = 10_000;
 
 pub struct Storage {
     conn: Mutex<Connection>,
@@ -103,6 +106,40 @@ impl Storage {
             );
 
             CREATE INDEX IF NOT EXISTS idx_conn_events_ts ON connection_events(id DESC);
+
+            CREATE TABLE IF NOT EXISTS ip_reputation (
+                ip TEXT PRIMARY KEY,
+                score INTEGER NOT NULL,
+                tier TEXT NOT NULL,
+                total_alerts INTEGER NOT NULL,
+                distinct_devices_json TEXT NOT NULL,
+                recent_kinds_json TEXT NOT NULL,
+                first_seen TEXT NOT NULL,
+                last_seen TEXT NOT NULL,
+                allowlisted INTEGER NOT NULL DEFAULT 0,
+                notes TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS ip_reputation_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ip TEXT NOT NULL,
+                device_id TEXT NOT NULL,
+                alert_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                severity TEXT NOT NULL,
+                score_delta INTEGER NOT NULL,
+                timestamp TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_ip_reputation_events_ip ON ip_reputation_events(ip, id DESC);
+
+            CREATE TABLE IF NOT EXISTS ip_reputation_dedup (
+                alert_id TEXT PRIMARY KEY,
+                event_count INTEGER NOT NULL,
+                touched INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_ip_reputation_dedup_touched ON ip_reputation_dedup(touched DESC);
             ",
         )?;
         if let Err(error) = conn.execute(
@@ -408,6 +445,299 @@ impl Storage {
         }
         Ok(out)
     }
+
+    /// Grava atomicamente a entrada de reputação, o evento, o mapa de deduplicação e o
+    /// despejo de um IP. Tudo acontece em uma única transação SQLite.
+    pub fn record_ip_reputation_update(
+        &self,
+        entry: &IpReputationEntry,
+        event: &IpReputationEvent,
+        dedup: (&str, u64, u64),
+        evicted_ip: Option<&str>,
+        max_events: i64,
+        max_dedup: i64,
+    ) -> Result<i64> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        Self::upsert_reputation_row(&tx, entry)?;
+        if let Some(ip) = evicted_ip {
+            Self::delete_evicted_ip(&tx, ip)?;
+        }
+        let event_id = Self::insert_reputation_event(&tx, event, max_events)?;
+        Self::upsert_dedup_row(&tx, dedup.0, dedup.1, dedup.2, max_dedup)?;
+        tx.commit()?;
+        Ok(event_id)
+    }
+
+    /// Persiste uma alteração de allowlist junto com o IP despejado, se houver, em uma
+    /// única transação.
+    pub fn upsert_ip_reputation_with_eviction(
+        &self,
+        entry: &IpReputationEntry,
+        evicted_ip: Option<&str>,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        Self::upsert_reputation_row(&tx, entry)?;
+        if let Some(ip) = evicted_ip {
+            Self::delete_evicted_ip(&tx, ip)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn upsert_reputation_row(conn: &Connection, entry: &IpReputationEntry) -> Result<()> {
+        let devices_json = serde_json::to_string(&entry.distinct_devices)?;
+        let kinds_json = serde_json::to_string(&entry.recent_kinds)?;
+        conn.execute(
+            "
+            INSERT INTO ip_reputation (ip, score, tier, total_alerts, distinct_devices_json, recent_kinds_json, first_seen, last_seen, allowlisted, notes)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            ON CONFLICT(ip) DO UPDATE SET
+                score = excluded.score,
+                tier = excluded.tier,
+                total_alerts = excluded.total_alerts,
+                distinct_devices_json = excluded.distinct_devices_json,
+                recent_kinds_json = excluded.recent_kinds_json,
+                first_seen = excluded.first_seen,
+                last_seen = excluded.last_seen,
+                allowlisted = excluded.allowlisted,
+                notes = excluded.notes
+            ",
+            params![
+                entry.ip,
+                i64::from(entry.score),
+                entry.tier.as_str(),
+                saturating_i64(entry.total_alerts),
+                devices_json,
+                kinds_json,
+                entry.first_seen.to_rfc3339(),
+                entry.last_seen.to_rfc3339(),
+                if entry.allowlisted { 1 } else { 0 },
+                entry.notes,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Remove o agregado e os eventos de um IP despejado. Feito na mesma transação da
+    /// gravação, para que um retorno futuro do IP não herde eventos órfãos.
+    fn delete_evicted_ip(conn: &Connection, ip: &str) -> Result<()> {
+        conn.execute("DELETE FROM ip_reputation WHERE ip = ?1", params![ip])?;
+        conn.execute(
+            "DELETE FROM ip_reputation_events WHERE ip = ?1",
+            params![ip],
+        )?;
+        Ok(())
+    }
+
+    fn insert_reputation_event(
+        conn: &Connection,
+        event: &IpReputationEvent,
+        max_events: i64,
+    ) -> Result<i64> {
+        conn.execute(
+            "INSERT INTO ip_reputation_events (ip, device_id, alert_id, kind, severity, score_delta, timestamp)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                event.ip,
+                event.device_id,
+                event.alert_id,
+                serde_json::to_string(&event.kind)?,
+                serde_json::to_string(&event.severity)?,
+                i64::from(event.score_delta),
+                event.timestamp.to_rfc3339(),
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        // Remove tudo que está além dos `max_events` mais recentes (indexado pela chave).
+        conn.execute(
+            "DELETE FROM ip_reputation_events WHERE id <= (SELECT id FROM ip_reputation_events ORDER BY id DESC LIMIT 1 OFFSET ?1)",
+            params![max_events],
+        )?;
+        Ok(id)
+    }
+
+    fn upsert_dedup_row(
+        conn: &Connection,
+        alert_id: &str,
+        event_count: u64,
+        touched: u64,
+        max_dedup: i64,
+    ) -> Result<()> {
+        conn.execute(
+            "INSERT INTO ip_reputation_dedup (alert_id, event_count, touched) VALUES (?1, ?2, ?3)
+             ON CONFLICT(alert_id) DO UPDATE SET
+                event_count = excluded.event_count,
+                touched = excluded.touched",
+            params![
+                alert_id,
+                saturating_i64(event_count),
+                saturating_i64(touched)
+            ],
+        )?;
+        conn.execute(
+            "DELETE FROM ip_reputation_dedup WHERE alert_id NOT IN (SELECT alert_id FROM ip_reputation_dedup ORDER BY touched DESC, alert_id DESC LIMIT ?1)",
+            params![max_dedup.max(0)],
+        )?;
+        Ok(())
+    }
+
+    /// Carrega o mapa de deduplicação `(alert_id, event_count, touched)`. Linhas inválidas
+    /// são ignoradas com aviso.
+    pub fn load_ip_reputation_dedup(&self) -> Result<Vec<(String, u64, u64)>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT alert_id, event_count, touched FROM ip_reputation_dedup ORDER BY touched",
+        )?;
+        let rows = stmt.query_map([], |row| Ok(Self::parse_dedup_row(row)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            match row? {
+                Ok(item) => out.push(item),
+                Err(reason) => warn!("linha de deduplicação de reputação ignorada: {reason}"),
+            }
+        }
+        Ok(out)
+    }
+
+    fn parse_dedup_row(row: &rusqlite::Row<'_>) -> std::result::Result<(String, u64, u64), String> {
+        let alert_id: String = row.get(0).map_err(|e| e.to_string())?;
+        if alert_id.is_empty() {
+            return Err("alert_id vazio".into());
+        }
+        let count: i64 = row.get(1).map_err(|e| e.to_string())?;
+        let touched: i64 = row.get(2).map_err(|e| e.to_string())?;
+        let count = u64::try_from(count).map_err(|_| "event_count negativo".to_string())?;
+        let touched = u64::try_from(touched).map_err(|_| "touched negativo".to_string())?;
+        Ok((alert_id, count, touched))
+    }
+
+    /// Carrega as entradas válidas. Linhas corrompidas são ignoradas com aviso; erros do
+    /// próprio SQLite são propagados.
+    pub fn load_ip_reputations(&self) -> Result<Vec<IpReputationEntry>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT ip, score, tier, total_alerts, distinct_devices_json, recent_kinds_json, first_seen, last_seen, allowlisted, notes
+             FROM ip_reputation ORDER BY ip",
+        )?;
+        let rows = stmt.query_map([], |row| Ok(Self::parse_reputation_row(row)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            match row? {
+                Ok(entry) => out.push(entry),
+                Err(reason) => warn!("linha de reputação de IP ignorada: {reason}"),
+            }
+        }
+        Ok(out)
+    }
+
+    fn parse_reputation_row(
+        row: &rusqlite::Row<'_>,
+    ) -> std::result::Result<IpReputationEntry, String> {
+        let text = |idx: usize| -> std::result::Result<String, String> {
+            row.get(idx).map_err(|e| e.to_string())
+        };
+        let ip = text(0)?;
+        if normalize_source_ip(&ip).as_deref() != Some(ip.as_str()) {
+            return Err(format!("ip inválido ou não canônico: {ip}"));
+        }
+        let score: i64 = row.get(1).map_err(|e| e.to_string())?;
+        let score = u32::try_from(score)
+            .ok()
+            .filter(|s| *s <= 1000)
+            .ok_or_else(|| format!("score fora de 0..=1000: {score}"))?;
+        let tier_str = text(2)?;
+        let tier = IpReputationTier::parse(&tier_str)
+            .ok_or_else(|| format!("tier inválido: {tier_str}"))?;
+        let total: i64 = row.get(3).map_err(|e| e.to_string())?;
+        let total_alerts = u64::try_from(total).map_err(|_| "total_alerts negativo".to_string())?;
+        let devices_json = text(4)?;
+        let distinct_devices: Vec<String> =
+            serde_json::from_str(&devices_json).map_err(|e| format!("distinct_devices: {e}"))?;
+        let kinds_json = text(5)?;
+        let recent_kinds: Vec<AlertKind> =
+            serde_json::from_str(&kinds_json).map_err(|e| format!("recent_kinds: {e}"))?;
+        let first_seen = parse_ts_strict(&text(6)?)?;
+        let last_seen = parse_ts_strict(&text(7)?)?;
+        let allowlisted = match row.get::<_, i64>(8).map_err(|e| e.to_string())? {
+            0 => false,
+            1 => true,
+            other => return Err(format!("allowlisted inválido: {other}")),
+        };
+        if tier != tier_for(score, allowlisted) {
+            return Err(format!("tier {tier_str} incoerente com score {score}"));
+        }
+        let notes: Option<String> = row.get(9).map_err(|e| e.to_string())?;
+        Ok(IpReputationEntry {
+            ip,
+            score,
+            tier,
+            total_alerts,
+            distinct_devices,
+            recent_kinds,
+            first_seen,
+            last_seen,
+            allowlisted,
+            notes,
+        })
+    }
+
+    /// Lista eventos de um IP, do mais recente para o mais antigo. Linhas inválidas são
+    /// ignoradas com aviso.
+    pub fn list_ip_reputation_events(
+        &self,
+        ip: &str,
+        limit: usize,
+    ) -> Result<Vec<IpReputationEvent>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        // Sem LIMIT na SQL: linhas corrompidas não reduzem o número de eventos válidos.
+        // A iteração é preguiçosa e para assim que `limit` eventos válidos forem coletados.
+        let mut stmt = conn.prepare(
+            "SELECT id, ip, device_id, alert_id, kind, severity, score_delta, timestamp
+             FROM ip_reputation_events WHERE ip = ?1 ORDER BY id DESC",
+        )?;
+        let rows = stmt.query_map(params![ip], |row| Ok(Self::parse_event_row(row)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            match row? {
+                Ok(event) => out.push(event),
+                Err(reason) => warn!("evento de reputação de IP ignorado: {reason}"),
+            }
+            if out.len() == limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    fn parse_event_row(row: &rusqlite::Row<'_>) -> std::result::Result<IpReputationEvent, String> {
+        let kind_str: String = row.get(4).map_err(|e| e.to_string())?;
+        let sev_str: String = row.get(5).map_err(|e| e.to_string())?;
+        let delta: i64 = row.get(6).map_err(|e| e.to_string())?;
+        let ts_str: String = row.get(7).map_err(|e| e.to_string())?;
+        Ok(IpReputationEvent {
+            id: row.get(0).map_err(|e| e.to_string())?,
+            ip: row.get(1).map_err(|e| e.to_string())?,
+            device_id: row.get(2).map_err(|e| e.to_string())?,
+            alert_id: row.get(3).map_err(|e| e.to_string())?,
+            kind: serde_json::from_str(&kind_str).map_err(|e| format!("kind: {e}"))?,
+            severity: serde_json::from_str(&sev_str).map_err(|e| format!("severity: {e}"))?,
+            score_delta: u32::try_from(delta).map_err(|_| "score_delta inválido".to_string())?,
+            timestamp: parse_ts_strict(&ts_str)?,
+        })
+    }
+
+    /// Apaga uma tabela ou índice. Usado apenas para simular falhas de persistência.
+    #[cfg(test)]
+    pub fn execute_sql_for_test(&self, sql: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute_batch(sql)?;
+        Ok(())
+    }
 }
 
 fn map_history_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConnectionHistoryEntry> {
@@ -432,6 +762,18 @@ fn parse_ts(s: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(s)
         .map(|dt| dt.with_timezone(&Utc))
         .unwrap_or_else(|_| Utc::now())
+}
+
+/// Versão estrita para a reputação: timestamp inválido invalida a linha em vez de virar `now`.
+fn parse_ts_strict(s: &str) -> std::result::Result<DateTime<Utc>, String> {
+    DateTime::parse_from_rfc3339(s)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|e| format!("timestamp inválido {s:?}: {e}"))
+}
+
+/// Converte inteiros sem negativar ou dar wrap: valores acima de `i64::MAX` são saturados.
+fn saturating_i64(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]
@@ -475,6 +817,396 @@ mod tests {
         device.gateway_mac = Some("00:11:22:33:44:55".into());
         storage.upsert_device(&device).unwrap();
         assert_eq!(storage.load_devices().unwrap(), vec![device]);
+    }
+
+    fn rep_entry(ip: &str, score: u32, total: u64) -> IpReputationEntry {
+        let now = Utc::now();
+        IpReputationEntry {
+            ip: ip.into(),
+            score,
+            tier: IpReputationTier::Observed,
+            total_alerts: total,
+            distinct_devices: vec!["dev-1".into(), "dev-2".into()],
+            recent_kinds: vec![AlertKind::PortScan, AlertKind::SynFlood],
+            first_seen: now,
+            last_seen: now,
+            allowlisted: false,
+            notes: None,
+        }
+    }
+
+    fn rep_event(ip: &str, alert_id: &str) -> IpReputationEvent {
+        IpReputationEvent {
+            id: 0,
+            ip: ip.into(),
+            device_id: "dev-2".into(),
+            alert_id: alert_id.into(),
+            kind: AlertKind::SynFlood,
+            severity: AlertSeverity::Critical,
+            score_delta: 70,
+            timestamp: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn ip_reputation_roundtrip_and_events() {
+        let storage = Storage::open_in_memory().unwrap();
+        let mut entry = rep_entry("198.51.100.9", 95, 4);
+        entry.tier = IpReputationTier::Clean;
+        entry.allowlisted = true;
+        entry.notes = Some("scanner interno de teste".into());
+        storage
+            .upsert_ip_reputation_with_eviction(&entry, None)
+            .unwrap();
+
+        let mut other = rep_entry("192.0.2.10", 5, 1);
+        other.tier = IpReputationTier::Observed;
+        storage
+            .upsert_ip_reputation_with_eviction(&other, None)
+            .unwrap();
+
+        let loaded = storage.load_ip_reputations().unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert!(loaded.contains(&entry));
+        assert!(loaded.contains(&other));
+
+        // Upsert atualiza a linha existente.
+        let mut updated = entry.clone();
+        updated.allowlisted = false;
+        updated.notes = None;
+        updated.tier = IpReputationTier::Hostile;
+        storage
+            .upsert_ip_reputation_with_eviction(&updated, None)
+            .unwrap();
+        let loaded = storage.load_ip_reputations().unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert!(loaded.contains(&updated));
+
+        let event = rep_event("198.51.100.9", "alert-rep-1");
+        storage
+            .record_ip_reputation_update(
+                &updated,
+                &event,
+                ("alert-rep-1", 1, 1),
+                None,
+                10_000,
+                10_000,
+            )
+            .unwrap();
+        let second_id = storage
+            .record_ip_reputation_update(
+                &updated,
+                &rep_event("198.51.100.9", "alert-rep-2"),
+                ("alert-rep-2", 1, 2),
+                None,
+                10_000,
+                10_000,
+            )
+            .unwrap();
+
+        let events = storage
+            .list_ip_reputation_events("198.51.100.9", 10)
+            .unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].id, second_id);
+        assert_eq!(events[0].alert_id, "alert-rep-2");
+        assert_eq!(events[1].alert_id, "alert-rep-1");
+        assert_eq!(events[1].kind, AlertKind::SynFlood);
+        assert_eq!(events[1].severity, AlertSeverity::Critical);
+        assert_eq!(
+            storage
+                .list_ip_reputation_events("198.51.100.9", 1)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(storage
+            .list_ip_reputation_events("203.0.113.200", 10)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn ip_reputation_events_are_capped() {
+        let storage = Storage::open_in_memory().unwrap();
+        let entry = rep_entry("198.51.100.11", 5, 1);
+        let event = rep_event("198.51.100.11", "alert-cap");
+        const CAP: i64 = 5;
+        let mut last = 0;
+        for idx in 0..(CAP + 3) {
+            last = storage
+                .record_ip_reputation_update(
+                    &entry,
+                    &event,
+                    (&format!("cap-{idx}"), 1, idx as u64 + 1),
+                    None,
+                    CAP,
+                    10_000,
+                )
+                .unwrap();
+        }
+        let kept = storage
+            .list_ip_reputation_events("198.51.100.11", 20_000)
+            .unwrap();
+        assert_eq!(kept.len(), CAP as usize);
+        assert_eq!(kept[0].id, last);
+        assert_eq!(kept[kept.len() - 1].id, last - CAP + 1);
+    }
+
+    #[test]
+    fn ip_reputation_dedup_is_capped_and_roundtrips() {
+        let storage = Storage::open_in_memory().unwrap();
+        let entry = rep_entry("198.51.100.12", 5, 1);
+        let event = rep_event("198.51.100.12", "alert-dedup");
+        for idx in 1..=3u64 {
+            storage
+                .record_ip_reputation_update(
+                    &entry,
+                    &event,
+                    (&format!("dedup-{idx}"), idx + 1, idx),
+                    None,
+                    10_000,
+                    2,
+                )
+                .unwrap();
+        }
+        let dedup = storage.load_ip_reputation_dedup().unwrap();
+        assert_eq!(
+            dedup,
+            vec![("dedup-2".to_string(), 3, 2), ("dedup-3".to_string(), 4, 3)]
+        );
+    }
+
+    #[test]
+    fn ip_reputation_eviction_is_applied_in_the_same_transaction() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage
+            .upsert_ip_reputation_with_eviction(&rep_entry("198.51.100.20", 5, 1), None)
+            .unwrap();
+        storage
+            .record_ip_reputation_update(
+                &rep_entry("198.51.100.21", 5, 1),
+                &rep_event("198.51.100.21", "alert-ev"),
+                ("alert-ev", 1, 1),
+                Some("198.51.100.20"),
+                10_000,
+                10_000,
+            )
+            .unwrap();
+        let ips: Vec<String> = storage
+            .load_ip_reputations()
+            .unwrap()
+            .into_iter()
+            .map(|e| e.ip)
+            .collect();
+        assert_eq!(ips, vec!["198.51.100.21".to_string()]);
+    }
+
+    #[test]
+    fn ip_reputation_total_alerts_saturates_instead_of_wrapping() {
+        let storage = Storage::open_in_memory().unwrap();
+        let entry = rep_entry("198.51.100.30", 5, u64::MAX);
+        storage
+            .upsert_ip_reputation_with_eviction(&entry, None)
+            .unwrap();
+        let loaded = storage.load_ip_reputations().unwrap();
+        assert_eq!(loaded[0].total_alerts, i64::MAX as u64);
+    }
+
+    #[test]
+    fn ip_reputation_event_limits_are_safe() {
+        let storage = Storage::open_in_memory().unwrap();
+        let entry = rep_entry("198.51.100.31", 5, 1);
+        storage
+            .record_ip_reputation_update(
+                &entry,
+                &rep_event("198.51.100.31", "alert-limit"),
+                ("alert-limit", 1, 1),
+                None,
+                10_000,
+                10_000,
+            )
+            .unwrap();
+        assert_eq!(
+            storage
+                .list_ip_reputation_events("198.51.100.31", usize::MAX)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(storage
+            .list_ip_reputation_events("198.51.100.31", 0)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn ip_reputation_skips_corrupt_rows_and_keeps_valid_ones() {
+        let storage = Storage::open_in_memory().unwrap();
+        let valid = rep_entry("198.51.100.93", 5, 1);
+        storage
+            .upsert_ip_reputation_with_eviction(&valid, None)
+            .unwrap();
+        let ts = "2026-01-01T00:00:00+00:00";
+        storage
+            .execute_sql_for_test(&format!(
+                "INSERT INTO ip_reputation (ip, score, tier, total_alerts, distinct_devices_json, recent_kinds_json, first_seen, last_seen, allowlisted, notes)
+                 VALUES ('198.51.100.90', 5, 'bogus', 1, '[]', '[]', '{ts}', '{ts}', 0, NULL);
+                 INSERT INTO ip_reputation (ip, score, tier, total_alerts, distinct_devices_json, recent_kinds_json, first_seen, last_seen, allowlisted, notes)
+                 VALUES ('198.51.100.91', 5, 'observed', 1, '{{not json', '[]', '{ts}', '{ts}', 0, NULL);"
+            ))
+            .unwrap();
+        let loaded = storage.load_ip_reputations().unwrap();
+        assert_eq!(loaded, vec![valid]);
+
+        storage
+            .record_ip_reputation_update(
+                &rep_entry("198.51.100.93", 5, 1),
+                &rep_event("198.51.100.93", "alert-ok"),
+                ("alert-ok", 2, 1),
+                None,
+                10_000,
+                10_000,
+            )
+            .unwrap();
+        storage
+            .execute_sql_for_test(&format!(
+                "INSERT INTO ip_reputation_events (ip, device_id, alert_id, kind, severity, score_delta, timestamp)
+                 VALUES ('198.51.100.93', 'dev-9', 'alert-bad', '\"not_a_kind\"', '\"low\"', 5, '{ts}');
+                 INSERT INTO ip_reputation_dedup (alert_id, event_count, touched) VALUES ('alert-neg', -1, 1);"
+            ))
+            .unwrap();
+        let events = storage
+            .list_ip_reputation_events("198.51.100.93", 10)
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].alert_id, "alert-ok");
+        let dedup = storage.load_ip_reputation_dedup().unwrap();
+        assert_eq!(dedup, vec![("alert-ok".to_string(), 2, 1)]);
+    }
+
+    #[test]
+    fn dedup_pruning_keeps_exact_count_on_tied_touched() {
+        let storage = Storage::open_in_memory().unwrap();
+        let entry = rep_entry("198.51.100.40", 5, 1);
+        let event = rep_event("198.51.100.40", "alert-tie");
+        for alert_id in ["dedup-a", "dedup-b", "dedup-c"] {
+            storage
+                .record_ip_reputation_update(&entry, &event, (alert_id, 1, 5), None, 10_000, 1)
+                .unwrap();
+        }
+        let dedup = storage.load_ip_reputation_dedup().unwrap();
+        assert_eq!(dedup, vec![("dedup-c".to_string(), 1, 5)]);
+    }
+
+    #[test]
+    fn ip_reputation_rejects_tier_inconsistent_with_score() {
+        let storage = Storage::open_in_memory().unwrap();
+        let mut valid = rep_entry("198.51.100.41", 0, 0);
+        valid.tier = IpReputationTier::Clean;
+        storage
+            .upsert_ip_reputation_with_eviction(&valid, None)
+            .unwrap();
+        let ts = "2026-01-01T00:00:00+00:00";
+        storage
+            .execute_sql_for_test(&format!(
+                "INSERT INTO ip_reputation (ip, score, tier, total_alerts, distinct_devices_json, recent_kinds_json, first_seen, last_seen, allowlisted, notes)
+                 VALUES ('198.51.100.42', 0, 'banned', 1, '[]', '[]', '{ts}', '{ts}', 0, NULL);"
+            ))
+            .unwrap();
+        let loaded = storage.load_ip_reputations().unwrap();
+        assert_eq!(loaded, vec![valid]);
+    }
+
+    #[test]
+    fn event_listing_skips_corrupt_newest_and_still_returns_limit() {
+        let storage = Storage::open_in_memory().unwrap();
+        let entry = rep_entry("198.51.100.43", 5, 1);
+        for (idx, alert_id) in ["old-1", "old-2"].into_iter().enumerate() {
+            storage
+                .record_ip_reputation_update(
+                    &entry,
+                    &rep_event("198.51.100.43", alert_id),
+                    (alert_id, 1, idx as u64 + 1),
+                    None,
+                    10_000,
+                    10_000,
+                )
+                .unwrap();
+        }
+        let ts = "2026-01-01T00:00:00+00:00";
+        storage
+            .execute_sql_for_test(&format!(
+                "INSERT INTO ip_reputation_events (ip, device_id, alert_id, kind, severity, score_delta, timestamp)
+                 VALUES ('198.51.100.43', 'dev-9', 'newest-bad', '\"not_a_kind\"', '\"low\"', 5, '{ts}');"
+            ))
+            .unwrap();
+        let events = storage
+            .list_ip_reputation_events("198.51.100.43", 2)
+            .unwrap();
+        let ids: Vec<&str> = events.iter().map(|e| e.alert_id.as_str()).collect();
+        assert_eq!(ids, vec!["old-2", "old-1"]);
+        assert!(storage
+            .list_ip_reputation_events("198.51.100.43", 0)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn eviction_removes_entry_and_its_events() {
+        let storage = Storage::open_in_memory().unwrap();
+        let old = rep_entry("198.51.100.50", 5, 1);
+        storage
+            .record_ip_reputation_update(
+                &old,
+                &rep_event("198.51.100.50", "evict-1"),
+                ("evict-1", 1, 1),
+                None,
+                10_000,
+                10_000,
+            )
+            .unwrap();
+        storage
+            .record_ip_reputation_update(
+                &rep_entry("198.51.100.51", 5, 1),
+                &rep_event("198.51.100.51", "evict-2"),
+                ("evict-2", 1, 2),
+                Some("198.51.100.50"),
+                10_000,
+                10_000,
+            )
+            .unwrap();
+        assert!(storage
+            .list_ip_reputation_events("198.51.100.50", 10)
+            .unwrap()
+            .is_empty());
+        assert!(storage
+            .load_ip_reputations()
+            .unwrap()
+            .iter()
+            .all(|e| e.ip != "198.51.100.50"));
+
+        // Caminho de allowlist também limpa eventos do IP despejado.
+        storage
+            .record_ip_reputation_update(
+                &old,
+                &rep_event("198.51.100.50", "evict-3"),
+                ("evict-3", 1, 3),
+                None,
+                10_000,
+                10_000,
+            )
+            .unwrap();
+        storage
+            .upsert_ip_reputation_with_eviction(
+                &rep_entry("198.51.100.52", 0, 0),
+                Some("198.51.100.50"),
+            )
+            .unwrap();
+        assert!(storage
+            .list_ip_reputation_events("198.51.100.50", 10)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

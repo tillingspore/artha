@@ -2,17 +2,19 @@ use crate::cloudflare::CloudflarePolicy;
 use crate::enrichment::RdnsCache;
 use crate::lan_map::{CrossNodeArpConflict, LanMapStore};
 use crate::notifier::DesktopNotifier;
-use crate::storage::Storage;
+use crate::reputation::{ReputationStore, MAX_TRACKED_ALERTS};
+use crate::storage::{Storage, MAX_IP_REPUTATION_EVENTS};
 use artha_common::detector::DeviceEngine;
 use artha_common::ThreatIntelDb;
 use artha_common::{
     ActiveConnection, AlertKind, AlertSeverity, DashboardEvent, DeviceInfo, FlowDirection,
-    HubStats, IpScope, LanSubnetMap, PeerHint, ProcessCategory, SecurityAlert, TelemetryBatch,
+    HubStats, IpReputationEntry, IpReputationEvent, IpReputationTier, IpScope, LanSubnetMap,
+    PeerHint, ProcessCategory, SecurityAlert, TelemetryBatch,
 };
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use tokio::sync::broadcast;
 use tracing::warn;
 
@@ -31,6 +33,10 @@ pub struct AppState {
     devices: RwLock<HashMap<String, DeviceInfo>>,
     engines: RwLock<HashMap<String, DeviceEngine>>,
     alerts: RwLock<HashMap<String, SecurityAlert>>,
+    reputation: Mutex<ReputationStore>,
+    /// Um lock por dispositivo: serializa `process_telemetry` do mesmo device para que a
+    /// ordem de `event_count` entre lotes concorrentes não quebre a deduplicação.
+    device_telemetry_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     active_sessions: RwLock<HashMap<String, u64>>,
     next_session_id: AtomicU64,
 }
@@ -82,6 +88,15 @@ impl AppState {
         for a in loaded_alerts {
             alerts_map.insert(a.id.clone(), a);
         }
+        let reputation_entries = storage.load_ip_reputations().unwrap_or_else(|e| {
+            warn!("Falha ao carregar reputação de IPs: {e}");
+            Vec::new()
+        });
+        let reputation_dedup = storage.load_ip_reputation_dedup().unwrap_or_else(|e| {
+            warn!("Falha ao carregar deduplicação de reputação: {e}");
+            Vec::new()
+        });
+        let reputation = ReputationStore::from_persisted(reputation_entries, reputation_dedup);
 
         Arc::new(Self {
             storage: Arc::new(storage),
@@ -96,6 +111,8 @@ impl AppState {
             devices: RwLock::new(devices_map),
             engines: RwLock::new(HashMap::new()),
             alerts: RwLock::new(alerts_map),
+            reputation: Mutex::new(reputation),
+            device_telemetry_locks: Mutex::new(HashMap::new()),
             active_sessions: RwLock::new(HashMap::new()),
             next_session_id: AtomicU64::new(0),
         })
@@ -182,9 +199,28 @@ impl AppState {
         self.broadcast_stats();
     }
 
+    /// Obtém o lock do dispositivo. O mapa guarda `Weak`, então a entrada some quando nenhum
+    /// lote a está usando; entradas mortas são podadas ao criar uma nova.
+    fn device_telemetry_lock(&self, device_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self
+            .device_telemetry_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(live) = locks.get(device_id).and_then(Weak::upgrade) {
+            return live;
+        }
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(device_id.to_string(), Arc::downgrade(&lock));
+        lock
+    }
+
     pub fn process_telemetry(self: &Arc<Self>, batch: TelemetryBatch) {
-        let now = Utc::now();
         let device_id = batch.device_id.clone();
+        let device_lock = self.device_telemetry_lock(&device_id);
+        let _device_guard = device_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // O relógio é lido depois do lock: lotes que esperaram não usam timestamps antigos.
+        let now = Utc::now();
         {
             let mut lan = self.lan.lock().unwrap_or_else(|e| e.into_inner());
             lan.observe(&device_id, &batch.arp_table, now);
@@ -321,6 +357,9 @@ impl AppState {
         if let Err(e) = self.storage.upsert_alert(&alert) {
             warn!("Falha ao persistir alerta {}: {e}", alert.id);
         }
+        if alert.source_ip.is_some() {
+            self.record_reputation(&alert);
+        }
         {
             let mut alerts = self.alerts.write().unwrap_or_else(|e| e.into_inner());
             alerts.insert(alert.id.clone(), alert.clone());
@@ -335,6 +374,75 @@ impl AppState {
             }
         }
         let _ = self.tx.send(DashboardEvent::AlertUpsert(alert));
+    }
+
+    /// Atualiza a reputação do IP de origem do alerta. O cálculo é feito sem alterar o motor;
+    /// a publicação em memória só acontece depois que o SQLite confirma a transação. O lock
+    /// do motor fica ativo durante a escrita para que outra operação não grave um snapshot
+    /// antigo por cima.
+    fn record_reputation(&self, alert: &SecurityAlert) {
+        let mut store = self.reputation.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(update) = store.prepare_alert(alert) else {
+            return;
+        };
+        let result = self.storage.record_ip_reputation_update(
+            &update.entry,
+            &update.event,
+            (&update.alert_id, update.event_count, update.touched),
+            update.evicted_ip.as_deref(),
+            MAX_IP_REPUTATION_EVENTS,
+            MAX_TRACKED_ALERTS as i64,
+        );
+        match result {
+            Ok(_) => store.apply_update(update),
+            Err(e) => warn!("Falha ao persistir reputação de {}: {e}", update.entry.ip),
+        }
+    }
+
+    pub fn reputation_list(
+        &self,
+        tier: Option<IpReputationTier>,
+        limit: Option<usize>,
+    ) -> Vec<IpReputationEntry> {
+        self.reputation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .list(tier, limit)
+    }
+
+    /// Retorna `Ok(None)` para IP sem reputação registrada e `Err` quando a leitura dos
+    /// eventos falha. Entrada e eventos são lidos sob o mesmo lock do motor.
+    pub fn reputation_detail(
+        &self,
+        ip: &str,
+        limit: usize,
+    ) -> Result<Option<(IpReputationEntry, Vec<IpReputationEvent>)>, String> {
+        let store = self.reputation.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = store.get(ip) else {
+            return Ok(None);
+        };
+        let events = self
+            .storage
+            .list_ip_reputation_events(&entry.ip, limit)
+            .map_err(|e| format!("falha ao ler eventos de reputação: {e}"))?;
+        Ok(Some((entry, events)))
+    }
+
+    /// Altera a allowlist de um IP. A alteração é persistida antes de ser publicada em
+    /// memória: se o SQLite falhar, o estado em memória permanece o mesmo.
+    pub fn set_ip_allowlist(
+        &self,
+        ip: &str,
+        allowlisted: bool,
+        notes: Option<String>,
+    ) -> Result<IpReputationEntry, String> {
+        let mut store = self.reputation.lock().unwrap_or_else(|e| e.into_inner());
+        let (entry, evicted_ip) = store.preview_allowlist(ip, allowlisted, notes, Utc::now())?;
+        self.storage
+            .upsert_ip_reputation_with_eviction(&entry, evicted_ip.as_deref())
+            .map_err(|e| format!("falha ao persistir reputação: {e}"))?;
+        store.commit_entry(entry.clone(), evicted_ip);
+        Ok(entry)
     }
 
     fn apply_rdns_update(&self, ip: &str, rdns: String) {
@@ -501,5 +609,264 @@ impl AppState {
         let _ = self
             .tx
             .send(DashboardEvent::StatsUpdate(self.compute_stats()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use artha_common::{DeviceCapabilities, PacketAlertSample};
+    use serde_json::json;
+
+    const RECREATE_EVENTS_SQL: &str = "
+        CREATE TABLE IF NOT EXISTS ip_reputation_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ip TEXT NOT NULL,
+            device_id TEXT NOT NULL,
+            alert_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            severity TEXT NOT NULL,
+            score_delta INTEGER NOT NULL,
+            timestamp TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_ip_reputation_events_ip ON ip_reputation_events(ip, id DESC);
+    ";
+
+    fn new_state(storage: Storage) -> Arc<AppState> {
+        AppState::new(
+            storage,
+            None,
+            "/nonexistent/web/dist".into(),
+            false,
+            Arc::new(ThreatIntelDb::empty()),
+            false,
+        )
+    }
+
+    fn rep_alert(id: &str, ip: &str, severity: AlertSeverity, event_count: u64) -> SecurityAlert {
+        let now = Utc::now();
+        SecurityAlert {
+            id: id.into(),
+            device_id: "rep-dev".into(),
+            device_name: "rep-dev".into(),
+            kind: AlertKind::PortScan,
+            severity,
+            title: "t".into(),
+            description: "d".into(),
+            source_ip: Some(ip.into()),
+            source_rdns: None,
+            process_name: None,
+            evidence: json!({}),
+            event_count,
+            first_seen: now,
+            last_seen: now,
+            acknowledged: false,
+        }
+    }
+
+    fn detail_entry(state: &AppState, ip: &str) -> Option<IpReputationEntry> {
+        state
+            .reputation_detail(ip, 10)
+            .unwrap()
+            .map(|(entry, _)| entry)
+    }
+
+    fn temp_db_path(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "artha-rep-{tag}-{}-{nanos}.sqlite",
+            std::process::id()
+        ))
+    }
+
+    fn remove_db_files(path: &std::path::Path) {
+        let base = path.to_string_lossy().to_string();
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{base}{suffix}"));
+        }
+    }
+
+    fn port_scan_batch(device_id: &str) -> TelemetryBatch {
+        let mut samples = Vec::new();
+        for port in 100..110u16 {
+            samples.push(PacketAlertSample::SynProbe {
+                src_ip: "203.0.113.9".into(),
+                dst_port: port,
+                count: 1,
+            });
+        }
+        TelemetryBatch {
+            device_id: device_id.into(),
+            timestamp: Utc::now(),
+            sockets: vec![],
+            flow_deltas: vec![],
+            packet_samples: samples,
+            arp_table: vec![],
+            auth_events: vec![],
+            dns_observations: vec![],
+            tls_observations: vec![],
+        }
+    }
+
+    fn device(id: &str) -> DeviceInfo {
+        let now = Utc::now();
+        DeviceInfo {
+            id: id.into(),
+            hostname: format!("host-{id}"),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            local_ips: vec!["192.168.1.10".into()],
+            capabilities: DeviceCapabilities {
+                proc_sockets: true,
+                deep_packet: true,
+                arp_monitor: true,
+                auth_logs: false,
+            },
+            agent_version: "0.1.0".into(),
+            connected_at: now,
+            last_seen: now,
+            online: true,
+            ..DeviceInfo::default()
+        }
+    }
+
+    #[test]
+    fn failed_allowlist_persist_leaves_memory_unchanged() {
+        let state = new_state(Storage::open_in_memory().unwrap());
+        let ip = "198.51.100.50";
+        state.upsert_alert(rep_alert("r1-a", ip, AlertSeverity::High, 1));
+        let before = detail_entry(&state, ip).unwrap();
+        assert!(!before.allowlisted);
+
+        state
+            .storage
+            .execute_sql_for_test("DROP TABLE ip_reputation")
+            .unwrap();
+        assert!(state
+            .set_ip_allowlist(ip, true, Some("nota".into()))
+            .is_err());
+        assert_eq!(detail_entry(&state, ip), Some(before));
+
+        // IP novo também não entra em memória quando a persistência falha.
+        assert!(state.set_ip_allowlist("198.51.100.51", true, None).is_err());
+        assert!(detail_entry(&state, "198.51.100.51").is_none());
+    }
+
+    #[test]
+    fn failed_alert_persist_is_retried_without_double_counting() {
+        let state = new_state(Storage::open_in_memory().unwrap());
+        let ip = "198.51.100.52";
+        let alert = rep_alert("r2-a", ip, AlertSeverity::Low, 1);
+
+        state
+            .storage
+            .execute_sql_for_test("DROP TABLE ip_reputation_events")
+            .unwrap();
+        state.upsert_alert(alert.clone());
+        // A transação falhou por inteiro: nem linha no SQLite nem entrada em memória.
+        assert!(state.storage.load_ip_reputations().unwrap().is_empty());
+        assert!(state.reputation_list(None, None).is_empty());
+
+        state
+            .storage
+            .execute_sql_for_test(RECREATE_EVENTS_SQL)
+            .unwrap();
+        state.upsert_alert(alert);
+        let stored = state.storage.load_ip_reputations().unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].score, 5);
+        assert_eq!(stored[0].total_alerts, 1);
+        assert_eq!(
+            state
+                .storage
+                .list_ip_reputation_events(ip, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(detail_entry(&state, ip).unwrap().score, 5);
+    }
+
+    #[test]
+    fn dedup_survives_restart_and_increments_count_once() {
+        let path = temp_db_path("r3");
+        let ip = "198.51.100.53";
+
+        let first = new_state(Storage::open(path.to_str().unwrap()).unwrap());
+        first.upsert_alert(rep_alert("r3-a", ip, AlertSeverity::Low, 1));
+        drop(first);
+
+        let second = new_state(Storage::open(path.to_str().unwrap()).unwrap());
+        // Reemissão do mesmo (alert.id, event_count) após reabrir não soma.
+        second.upsert_alert(rep_alert("r3-a", ip, AlertSeverity::Low, 1));
+        let entry = detail_entry(&second, ip).unwrap();
+        assert_eq!((entry.score, entry.total_alerts), (5, 1));
+
+        // Incremento soma apenas uma vez.
+        second.upsert_alert(rep_alert("r3-a", ip, AlertSeverity::Low, 2));
+        let entry = detail_entry(&second, ip).unwrap();
+        assert_eq!((entry.score, entry.total_alerts), (10, 2));
+        drop(second);
+        remove_db_files(&path);
+    }
+
+    #[test]
+    fn concurrent_telemetry_for_one_device_matches_sequential_result() {
+        const BATCHES: usize = 2;
+        let sequential = new_state(Storage::open_in_memory().unwrap());
+        sequential.register_device(device("rep-seq"));
+        for _ in 0..BATCHES {
+            sequential.process_telemetry(port_scan_batch("rep-seq"));
+        }
+        let expected = detail_entry(&sequential, "203.0.113.9").unwrap();
+        assert!(
+            expected.score > 0 && expected.score < 1000,
+            "score={} total={}",
+            expected.score,
+            expected.total_alerts
+        );
+
+        let concurrent = new_state(Storage::open_in_memory().unwrap());
+        concurrent.register_device(device("rep-par"));
+        std::thread::scope(|scope| {
+            for _ in 0..BATCHES {
+                let state = Arc::clone(&concurrent);
+                scope.spawn(move || state.process_telemetry(port_scan_batch("rep-par")));
+            }
+        });
+        let actual = detail_entry(&concurrent, "203.0.113.9").unwrap();
+        assert_eq!(actual.score, expected.score);
+        assert_eq!(actual.total_alerts, expected.total_alerts);
+    }
+
+    #[test]
+    fn device_lock_map_does_not_accumulate_dead_entries() {
+        let state = new_state(Storage::open_in_memory().unwrap());
+        for idx in 0..20 {
+            let device_id = format!("rep-disposable-{idx}");
+            state.register_device(device(&device_id));
+            state.process_telemetry(port_scan_batch(&device_id));
+        }
+        let len = state
+            .device_telemetry_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        assert!(len <= 1, "dead device locks kept: {len}");
+
+        // Um lock vivo é mantido no mapa e some quando solto.
+        let held = state.device_telemetry_lock("rep-held");
+        assert_eq!(
+            state
+                .device_telemetry_locks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            1
+        );
+        drop(held);
     }
 }

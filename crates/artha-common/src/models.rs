@@ -369,6 +369,67 @@ pub struct SecurityAlert {
     pub acknowledged: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum IpReputationTier {
+    #[default]
+    Clean,
+    Observed,
+    Suspicious,
+    Hostile,
+    Banned,
+}
+
+impl IpReputationTier {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            IpReputationTier::Clean => "clean",
+            IpReputationTier::Observed => "observed",
+            IpReputationTier::Suspicious => "suspicious",
+            IpReputationTier::Hostile => "hostile",
+            IpReputationTier::Banned => "banned",
+        }
+    }
+
+    /// Parses a tier name as produced by [`IpReputationTier::as_str`].
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "clean" => Some(IpReputationTier::Clean),
+            "observed" => Some(IpReputationTier::Observed),
+            "suspicious" => Some(IpReputationTier::Suspicious),
+            "hostile" => Some(IpReputationTier::Hostile),
+            "banned" => Some(IpReputationTier::Banned),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IpReputationEntry {
+    pub ip: String,
+    pub score: u32,
+    pub tier: IpReputationTier,
+    pub total_alerts: u64,
+    pub distinct_devices: Vec<String>,
+    pub recent_kinds: Vec<AlertKind>,
+    pub first_seen: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+    pub allowlisted: bool,
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IpReputationEvent {
+    pub id: i64,
+    pub ip: String,
+    pub device_id: String,
+    pub alert_id: String,
+    pub kind: AlertKind,
+    pub severity: AlertSeverity,
+    pub score_delta: u32,
+    pub timestamp: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConnectionHistoryEntry {
     pub id: i64,
