@@ -486,6 +486,19 @@ impl Storage {
         Ok(())
     }
 
+    pub fn delete_evicted_ips(&self, ips: &[String]) -> Result<()> {
+        if ips.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        for ip in ips {
+            Self::delete_evicted_ip(&tx, ip)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     fn upsert_reputation_row(conn: &Connection, entry: &IpReputationEntry) -> Result<()> {
         let devices_json = serde_json::to_string(&entry.distinct_devices)?;
         let kinds_json = serde_json::to_string(&entry.recent_kinds)?;

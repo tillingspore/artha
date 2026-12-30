@@ -27,6 +27,26 @@ use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::net::IpAddr;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AllowlistPreviewError {
+    InvalidIp(String),
+    CapacityFull(String),
+}
+
+impl AllowlistPreviewError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::InvalidIp(message) | Self::CapacityFull(message) => message,
+        }
+    }
+}
+
+impl std::fmt::Display for AllowlistPreviewError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.message())
+    }
+}
+
 /// Limite de alertas acompanhados pelo mapa de deduplicação.
 pub const MAX_TRACKED_ALERTS: usize = 10_000;
 /// Limite de IPs mantidos em memória e no SQLite.
@@ -141,8 +161,9 @@ fn blank_entry(
 impl ReputationStore {
     /// Restaura o motor a partir do estado persistido: entradas e mapa de deduplicação
     /// `(alert_id, event_count, touched)`. A sequência continua a partir do maior `touched`.
+    #[cfg(test)]
     pub fn from_persisted(entries: Vec<IpReputationEntry>, dedup: Vec<(String, u64, u64)>) -> Self {
-        Self::restore(entries, dedup, MAX_REPUTATION_ENTRIES)
+        Self::from_persisted_with_max_and_evictions(entries, dedup, MAX_REPUTATION_ENTRIES).0
     }
 
     /// Restauração com limite de entradas customizado, usada nos testes de despejo.
@@ -152,6 +173,14 @@ impl ReputationStore {
         dedup: Vec<(String, u64, u64)>,
         max_entries: usize,
     ) -> Self {
+        Self::from_persisted_with_max_and_evictions(entries, dedup, max_entries).0
+    }
+
+    pub fn from_persisted_with_max_and_evictions(
+        entries: Vec<IpReputationEntry>,
+        dedup: Vec<(String, u64, u64)>,
+        max_entries: usize,
+    ) -> (Self, Vec<String>) {
         Self::restore(entries, dedup, max_entries)
     }
 
@@ -162,11 +191,12 @@ impl ReputationStore {
         entries: Vec<IpReputationEntry>,
         dedup: Vec<(String, u64, u64)>,
         max_entries: usize,
-    ) -> Self {
+    ) -> (Self, Vec<String>) {
         let mut store = Self {
             max_entries,
             ..Self::default()
         };
+        let mut evicted_ips = Vec::new();
         for mut entry in entries {
             entry.distinct_devices.truncate(MAX_DISTINCT_DEVICES);
             entry.recent_kinds.truncate(MAX_RECENT_KINDS);
@@ -176,6 +206,7 @@ impl ReputationStore {
             match store.eviction_victim() {
                 Some(ip) => {
                     store.entries.remove(&ip);
+                    evicted_ips.push(ip);
                 }
                 None => break,
             }
@@ -187,7 +218,7 @@ impl ReputationStore {
                 .insert(alert_id, TrackedAlert { count, touched });
         }
         store.trim_tracked_alerts();
-        store
+        (store, evicted_ips)
     }
 
     /// Versão com limite de entradas customizado, usada nos testes de despejo.
@@ -308,7 +339,9 @@ impl ReputationStore {
             let oldest = self
                 .tracked_alerts
                 .iter()
-                .min_by_key(|(_, tracked)| tracked.touched)
+                .min_by(|(id_a, a), (id_b, b)| {
+                    a.touched.cmp(&b.touched).then_with(|| id_a.cmp(id_b))
+                })
                 .map(|(id, _)| id.clone());
             match oldest {
                 Some(id) => {
@@ -363,20 +396,23 @@ impl ReputationStore {
         allowlisted: bool,
         notes: Option<String>,
         now: DateTime<Utc>,
-    ) -> Result<(IpReputationEntry, Option<String>), String> {
+    ) -> Result<(IpReputationEntry, Option<String>), AllowlistPreviewError> {
         let trimmed = ip.trim();
         if trimmed.is_empty() {
-            return Err("IP vazio".into());
+            return Err(AllowlistPreviewError::InvalidIp("IP vazio".into()));
         }
-        let normalized = normalize_source(Some(trimmed))
-            .ok_or_else(|| format!("IP inválido ou não suportado: {trimmed}"))?;
+        let normalized = normalize_source(Some(trimmed)).ok_or_else(|| {
+            AllowlistPreviewError::InvalidIp(format!("IP inválido ou não suportado: {trimmed}"))
+        })?;
 
         let (mut entry, evicted_ip) = match self.entries.get(&normalized) {
             Some(existing) => (existing.clone(), None),
             None => {
                 let evicted_ip = if self.entries.len() >= self.max_entries {
                     Some(self.eviction_victim().ok_or_else(|| {
-                        "mapa de reputação cheio apenas com IPs em allowlist".to_string()
+                        AllowlistPreviewError::CapacityFull(
+                            "mapa de reputação cheio apenas com IPs em allowlist".to_string(),
+                        )
                     })?)
                 } else {
                     None
@@ -414,7 +450,9 @@ impl ReputationStore {
         notes: Option<String>,
         now: DateTime<Utc>,
     ) -> Result<IpReputationEntry, String> {
-        let (entry, evicted_ip) = self.preview_allowlist(ip, allowlisted, notes, now)?;
+        let (entry, evicted_ip) = self
+            .preview_allowlist(ip, allowlisted, notes, now)
+            .map_err(|error| error.message().to_string())?;
         self.commit_entry(entry.clone(), evicted_ip);
         Ok(entry)
     }
@@ -710,6 +748,21 @@ mod tests {
         assert_eq!(store.tracked_count(), MAX_TRACKED_ALERTS);
         // O alerta mais antigo foi removido e uma reemissão volta a contar.
         assert!(!store.tracked_alerts.contains_key("id-0"));
+    }
+
+    #[test]
+    fn dedup_tie_break_removes_smallest_alert_ids() {
+        let dedup = (0..(MAX_TRACKED_ALERTS + 2))
+            .map(|idx| (format!("alert-{idx:05}"), 1, 5))
+            .collect();
+        let (store, _) =
+            ReputationStore::from_persisted_with_max_and_evictions(Vec::new(), dedup, 50_000);
+
+        assert_eq!(store.tracked_alerts.len(), MAX_TRACKED_ALERTS);
+        assert!(!store.tracked_alerts.contains_key("alert-00000"));
+        assert!(!store.tracked_alerts.contains_key("alert-00001"));
+        assert!(store.tracked_alerts.contains_key("alert-00002"));
+        assert!(store.tracked_alerts.contains_key("alert-10001"));
     }
 
     #[test]
