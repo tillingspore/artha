@@ -1,14 +1,18 @@
+use crate::bans::BanError;
 use crate::reputation::normalize_source_ip;
 use crate::state::{AppState, SetAllowlistError};
 use artha_common::classifier::normalize_ip_str;
-use artha_common::{AgentMessage, AlertSeverity, IpReputationTier, IpScope, ProcessCategory};
+use artha_common::config::NodeExposure;
+use artha_common::{
+    AgentMessage, AlertSeverity, BanScope, HubMessage, IpReputationTier, IpScope, ProcessCategory,
+};
 use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -81,6 +85,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/reputation/{ip}/allowlist",
             post(reputation_allowlist_handler),
         )
+        .route(
+            "/api/bans",
+            get(bans_list_handler).post(bans_create_handler),
+        )
+        .route("/api/bans/sync", get(bans_sync_handler))
+        .route("/api/bans/{ip}", delete(bans_unban_handler))
+        .route("/api/bans/{ip}/unban", post(bans_unban_handler))
         .route("/ws/agent", get(ws_agent_handler))
         .route("/ws/dashboard", get(ws_dashboard_handler));
 
@@ -98,7 +109,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             HeaderValue::from_static("http://127.0.0.1:5173"),
             HeaderValue::from_static("http://localhost:5173"),
         ]))
-        .allow_methods([Method::GET, Method::POST])
+        .allow_methods([Method::GET, Method::POST, Method::DELETE])
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]);
 
     app.layer(cors)
@@ -416,6 +427,140 @@ async fn reputation_allowlist_handler(
     }
 }
 
+#[derive(Deserialize)]
+struct BanListQuery {
+    active_only: Option<bool>,
+    scope: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct BanSyncQuery {
+    since_version: Option<u64>,
+    exposure: Option<String>,
+    subnets: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct BanCreateBody {
+    ip: String,
+    scope: BanScope,
+    duration_secs: Option<u64>,
+    #[serde(default)]
+    reason: String,
+}
+
+fn ban_error_response(error: BanError) -> Response {
+    let status = match &error {
+        BanError::InvalidInput(_) => StatusCode::BAD_REQUEST,
+        BanError::Allowlisted(_) | BanError::CapacityFull(_) => StatusCode::CONFLICT,
+        BanError::NotFound(_) => StatusCode::NOT_FOUND,
+        BanError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, Json(json!({ "error": error.message() }))).into_response()
+}
+
+fn parse_exposure(raw: &str) -> Option<NodeExposure> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Some(NodeExposure::Auto),
+        "public" => Some(NodeExposure::Public),
+        "private" => Some(NodeExposure::Private),
+        "overlay" => Some(NodeExposure::Overlay),
+        _ => None,
+    }
+}
+
+async fn bans_list_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if !check_auth(&state, &headers, token_from_uri(&uri).as_deref()) {
+        return unauthorized_response();
+    }
+    let Ok(Query(q)) = Query::<BanListQuery>::try_from_uri(&uri) else {
+        return bad_request("parâmetros inválidos");
+    };
+    let scope = match q.scope.as_deref() {
+        None => None,
+        Some(raw) => match BanScope::parse(raw) {
+            Ok(scope) => Some(scope),
+            Err(message) => return bad_request(&message),
+        },
+    };
+    let limit = q.limit.map(|limit| limit.min(5_000));
+    Json(state.list_bans(q.active_only.unwrap_or(false), scope.as_ref(), limit)).into_response()
+}
+
+async fn bans_create_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    uri: Uri,
+    body: Result<Json<BanCreateBody>, JsonRejection>,
+) -> Response {
+    if !check_auth(&state, &headers, token_from_uri(&uri).as_deref()) {
+        return unauthorized_response();
+    }
+    let Json(body) = match body {
+        Ok(body) => body,
+        Err(rejection) => return bad_request(&rejection.body_text()),
+    };
+    match state.create_manual_ban(&body.ip, body.scope, body.duration_secs, &body.reason) {
+        Ok(ban) => (StatusCode::OK, Json(ban)).into_response(),
+        Err(error) => ban_error_response(error),
+    }
+}
+
+async fn bans_unban_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    uri: Uri,
+    path: Result<Path<String>, PathRejection>,
+) -> Response {
+    if !check_auth(&state, &headers, token_from_uri(&uri).as_deref()) {
+        return unauthorized_response();
+    }
+    let Ok(Path(ip)) = path else {
+        return bad_request("IP inválido");
+    };
+    match state.unban_ip(&ip) {
+        Ok(ban) => (StatusCode::OK, Json(ban)).into_response(),
+        Err(error) => ban_error_response(error),
+    }
+}
+
+async fn bans_sync_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if !check_auth(&state, &headers, token_from_uri(&uri).as_deref()) {
+        return unauthorized_response();
+    }
+    let Ok(Query(q)) = Query::<BanSyncQuery>::try_from_uri(&uri) else {
+        return bad_request("parâmetros inválidos");
+    };
+    let exposure = match q.exposure.as_deref() {
+        None => NodeExposure::Auto,
+        Some(raw) => match parse_exposure(raw) {
+            Some(exposure) => exposure,
+            None => return bad_request("exposure inválido"),
+        },
+    };
+    let subnets: Vec<String> = q
+        .subnets
+        .as_deref()
+        .map(|raw| {
+            raw.split(',')
+                .map(|item| item.trim().to_string())
+                .filter(|item| !item.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let delta = state.ban_sync_query(q.since_version.unwrap_or(0), exposure, &subnets);
+    Json(delta).into_response()
+}
+
 async fn ws_agent_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
@@ -430,90 +575,238 @@ async fn ws_agent_handler(
     ws.on_upgrade(move |socket| handle_agent_socket(socket, state))
 }
 
-async fn handle_agent_socket(mut socket: WebSocket, state: Arc<AppState>) {
-    let mut registered: Option<(String, u64)> = None;
+struct AgentRegistration {
+    device_id: String,
+    session_id: u64,
+    exposure: NodeExposure,
+    subnets: Vec<String>,
+    last_ban_version: u64,
+}
 
-    while let Some(msg_result) = socket.recv().await {
-        match msg_result {
-            Ok(Message::Text(text)) => match serde_json::from_str::<AgentMessage>(text.as_str()) {
-                Ok(AgentMessage::Register(info)) => {
-                    if let Some((existing_id, _)) = &registered {
-                        if existing_id != &info.id {
-                            warn!(
-                                    "Register duplicado rejeitado: '{}' já registrado nesta conexão (novo: '{}')",
-                                    existing_id, info.id
-                                );
-                            continue;
-                        }
-                    }
-                    info!(
-                        "Agente conectado: {} ({}) [deep_packet={}, arp={}, auth={}]",
-                        info.hostname,
-                        info.id,
-                        info.capabilities.deep_packet,
-                        info.capabilities.arp_monitor,
-                        info.capabilities.auth_logs
-                    );
-                    let device_id = info.id.clone();
-                    let session_id = state.register_device(info);
-                    registered = Some((device_id, session_id));
-                }
-                Ok(AgentMessage::Telemetry(batch)) => {
-                    match &registered {
-                        None => {
-                            warn!(
-                                "Telemetria ignorada: recebida antes de Register (device_id='{}')",
-                                batch.device_id
+async fn send_hub_message(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    message: &HubMessage,
+) -> bool {
+    match serde_json::to_string(message) {
+        Ok(payload) => sender.send(Message::Text(payload.into())).await.is_ok(),
+        Err(error) => {
+            warn!("Falha ao serializar mensagem do hub: {error}");
+            true
+        }
+    }
+}
+
+async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
+    let (mut sender, mut receiver) = socket.split();
+    let mut ban_rx = state.ban_tx.subscribe();
+    let mut registered: Option<AgentRegistration> = None;
+
+    loop {
+        tokio::select! {
+            ban_event = ban_rx.recv() => {
+                match ban_event {
+                    Ok(_) => {
+                        if let Some(reg) = registered.as_mut() {
+                            let delta = state.ban_sync_query(
+                                reg.last_ban_version,
+                                reg.exposure,
+                                &reg.subnets,
                             );
-                            continue;
+                            reg.last_ban_version = delta.version.max(reg.last_ban_version);
+                            if (!delta.bans.is_empty() || !delta.revoked_ips.is_empty())
+                                && !send_hub_message(&mut sender, &HubMessage::BanSync(delta)).await
+                            {
+                                break;
+                            }
                         }
-                        Some((device_id, _)) if device_id != &batch.device_id => {
-                            warn!(
-                                    "Telemetria ignorada: device_id '{}' não corresponde ao registrado '{}'",
-                                    batch.device_id, device_id
-                                );
-                            continue;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        if let Some(reg) = registered.as_mut() {
+                            let delta = state.ban_sync_query(
+                                reg.last_ban_version,
+                                reg.exposure,
+                                &reg.subnets,
+                            );
+                            reg.last_ban_version = delta.version.max(reg.last_ban_version);
+                            if !send_hub_message(&mut sender, &HubMessage::BanSync(delta)).await {
+                                break;
+                            }
                         }
-                        Some(_) => {}
                     }
-                    state.process_telemetry(batch);
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
-                Ok(AgentMessage::Heartbeat { device_id, .. }) => match &registered {
-                    None => {
-                        warn!(
-                            "Heartbeat ignorado: recebido antes de Register (device_id='{}')",
-                            device_id
-                        );
-                        continue;
-                    }
-                    Some((registered_id, _)) if registered_id != &device_id => {
-                        warn!(
-                            "Heartbeat ignorado: device_id '{}' não corresponde ao registrado '{}'",
-                            device_id, registered_id
-                        );
-                        continue;
-                    }
-                    Some(_) => {}
-                },
-                Err(e) => {
-                    warn!("Mensagem inválida do agente: {e}");
-                }
-            },
-            Ok(Message::Ping(payload)) => {
-                let _ = socket.send(Message::Pong(payload)).await;
             }
-            Ok(Message::Close(_)) => break,
-            Ok(_) => {}
-            Err(e) => {
-                warn!("Erro no WebSocket do agente: {e}");
-                break;
+            incoming = receiver.next() => {
+                match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        match serde_json::from_str::<AgentMessage>(text.as_str()) {
+                            Ok(AgentMessage::Register(info)) => {
+                                if let Some(reg) = &registered {
+                                    if reg.device_id != info.id {
+                                        warn!(
+                                            "Register duplicado rejeitado: '{}' já registrado nesta conexão (novo: '{}')",
+                                            reg.device_id, info.id
+                                        );
+                                        continue;
+                                    }
+                                }
+                                info!(
+                                    "Agente conectado: {} ({}) [deep_packet={}, arp={}, auth={}]",
+                                    info.hostname,
+                                    info.id,
+                                    info.capabilities.deep_packet,
+                                    info.capabilities.arp_monitor,
+                                    info.capabilities.auth_logs
+                                );
+                                let device_id = info.id.clone();
+                                let exposure = info.exposure;
+                                let subnets = info.subnets.clone();
+                                let session_id = state.register_device(info);
+                                let delta = state.ban_sync_for_device(&device_id, 0);
+                                let last_ban_version = delta.version;
+                                let has_initial = !delta.bans.is_empty() || delta.version > 0;
+                                registered = Some(AgentRegistration {
+                                    device_id,
+                                    session_id,
+                                    exposure,
+                                    subnets,
+                                    last_ban_version,
+                                });
+                                if has_initial
+                                    && !send_hub_message(
+                                        &mut sender,
+                                        &HubMessage::BanSync(delta),
+                                    )
+                                    .await
+                                {
+                                    break;
+                                }
+                            }
+                            Ok(AgentMessage::Telemetry(batch)) => {
+                                match &registered {
+                                    None => {
+                                        warn!(
+                                            "Telemetria ignorada: recebida antes de Register (device_id='{}')",
+                                            batch.device_id
+                                        );
+                                        continue;
+                                    }
+                                    Some(reg) if reg.device_id != batch.device_id => {
+                                        warn!(
+                                            "Telemetria ignorada: device_id '{}' não corresponde ao registrado '{}'",
+                                            batch.device_id, reg.device_id
+                                        );
+                                        continue;
+                                    }
+                                    Some(_) => {}
+                                }
+                                state.process_telemetry(batch);
+                            }
+                            Ok(AgentMessage::Heartbeat { device_id, .. }) => {
+                                match &registered {
+                                    None => {
+                                        warn!(
+                                            "Heartbeat ignorado: recebido antes de Register (device_id='{}')",
+                                            device_id
+                                        );
+                                        continue;
+                                    }
+                                    Some(reg) if reg.device_id != device_id => {
+                                        warn!(
+                                            "Heartbeat ignorado: device_id '{}' não corresponde ao registrado '{}'",
+                                            device_id, reg.device_id
+                                        );
+                                        continue;
+                                    }
+                                    Some(_) => {}
+                                }
+                            }
+                            Ok(AgentMessage::BanSyncRequest {
+                                device_id,
+                                since_version,
+                            }) => {
+                                let Some(reg) = registered.as_mut() else {
+                                    warn!(
+                                        "BanSyncRequest ignorado: recebido antes de Register (device_id='{}')",
+                                        device_id
+                                    );
+                                    continue;
+                                };
+                                if reg.device_id != device_id {
+                                    warn!(
+                                        "BanSyncRequest ignorado: device_id '{}' não corresponde ao registrado '{}'",
+                                        device_id, reg.device_id
+                                    );
+                                    continue;
+                                }
+                                let delta = state.ban_sync_query(
+                                    since_version,
+                                    reg.exposure,
+                                    &reg.subnets,
+                                );
+                                reg.last_ban_version =
+                                    reg.last_ban_version.max(delta.version);
+                                if !send_hub_message(&mut sender, &HubMessage::BanSync(delta))
+                                    .await
+                                {
+                                    break;
+                                }
+                            }
+                            Ok(AgentMessage::LocalBlockReport {
+                                device_id,
+                                ip,
+                                duration_secs,
+                                reason,
+                                timestamp,
+                            }) => {
+                                let matches = registered
+                                    .as_ref()
+                                    .map(|reg| reg.device_id == device_id)
+                                    .unwrap_or(false);
+                                if !matches {
+                                    warn!(
+                                        "LocalBlockReport ignorado: device_id '{}' ausente ou divergente",
+                                        device_id
+                                    );
+                                    continue;
+                                }
+                                if let Err(error) = state.report_local_block(
+                                    &device_id,
+                                    &ip,
+                                    duration_secs,
+                                    &reason,
+                                    timestamp,
+                                ) {
+                                    warn!(
+                                        "Falha ao processar LocalBlockReport de {}: {error}",
+                                        device_id
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                warn!("Mensagem inválida do agente: {e}");
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        if sender.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Err(e)) => {
+                        warn!("Erro no WebSocket do agente: {e}");
+                        break;
+                    }
+                    Some(Ok(_)) => {}
+                }
             }
         }
     }
 
-    if let Some((dev_id, session_id)) = registered {
-        info!("Agente desconectado: {dev_id}");
-        state.mark_device_offline(&dev_id, session_id);
+    if let Some(reg) = registered {
+        info!("Agente desconectado: {}", reg.device_id);
+        state.mark_device_offline(&reg.device_id, reg.session_id);
     }
 }
 
@@ -2365,6 +2658,324 @@ mod tests {
         }
         assert!(offline, "new session close must mark device offline");
 
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn ban_routes_auth_precedes_extractor_errors() {
+        let state = AppState::new(
+            Storage::open_in_memory().unwrap(),
+            Some("segredo-teste".into()),
+            "/nonexistent/web/dist".into(),
+            false,
+            Arc::new(artha_common::ThreatIntelDb::empty()),
+            false,
+        );
+        let router = build_router(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let json_headers = [("Content-Type", "application/json")];
+
+        let (status, _, _) = raw_http(addr, "GET", "/api/bans?limit=notanumber", &[]).await;
+        assert_eq!(status, 401);
+        let (status, _, _) = raw_http(addr, "GET", "/api/bans?scope=bogus", &[]).await;
+        assert_eq!(status, 401);
+        let (status, _, _) =
+            raw_http_with_body(addr, "POST", "/api/bans", &json_headers, "{bad json").await;
+        assert_eq!(status, 401);
+        let (status, _, _) = raw_http(addr, "POST", "/api/bans/203.0.113.90/unban", &[]).await;
+        assert_eq!(status, 401);
+        let (status, _, _) = raw_http(addr, "DELETE", "/api/bans/203.0.113.90", &[]).await;
+        assert_eq!(status, 401);
+        let (status, _, _) = raw_http(addr, "GET", "/api/bans/sync?since_version=bad", &[]).await;
+        assert_eq!(status, 401);
+
+        let (status, _, _) = raw_http(
+            addr,
+            "GET",
+            "/api/bans?scope=bogus",
+            &[("Authorization", "Bearer segredo-teste")],
+        )
+        .await;
+        assert_eq!(status, 400);
+        let (status, _, _) = raw_http(
+            addr,
+            "GET",
+            "/api/bans/sync?exposure=bogus",
+            &[("Authorization", "Bearer segredo-teste")],
+        )
+        .await;
+        assert_eq!(status, 400);
+        let (status, _, _) = raw_http(addr, "GET", "/api/bans?token=segredo-teste", &[]).await;
+        assert_eq!(status, 200);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn ban_api_create_list_unban_and_sync() {
+        use serde_json::Value;
+
+        let state = AppState::new(
+            Storage::open_in_memory().unwrap(),
+            None,
+            "/nonexistent/web/dist".into(),
+            false,
+            Arc::new(artha_common::ThreatIntelDb::empty()),
+            false,
+        );
+        state
+            .set_ip_allowlist("198.51.100.201", true, None)
+            .unwrap();
+        let router = build_router(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let json_headers = [("Content-Type", "application/json")];
+
+        // 200 criação manual.
+        let (status, _, body) = raw_http_with_body(
+            addr,
+            "POST",
+            "/api/bans",
+            &json_headers,
+            r#"{"ip":"203.0.113.201","scope":"public_nodes","duration_secs":300,"reason":"scan"}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let ban: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(ban["ip"], "203.0.113.201");
+        assert_eq!(ban["scope"], "public_nodes");
+        assert_eq!(ban["source"], "manual");
+        assert_eq!(ban["active"], true);
+        assert_eq!(ban["version"], 1);
+
+        // Outro ban de escopo AllNodes para testar filtro de sync.
+        let (status, _, _) = raw_http_with_body(
+            addr,
+            "POST",
+            "/api/bans",
+            &json_headers,
+            r#"{"ip":"203.0.113.202","scope":"all_nodes","reason":"global"}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+
+        // 400: IP inválido, loopback, escopo inválido, JSON malformado.
+        let (status, _, _) = raw_http_with_body(
+            addr,
+            "POST",
+            "/api/bans",
+            &json_headers,
+            r#"{"ip":"not-an-ip","scope":"all_nodes","reason":"x"}"#,
+        )
+        .await;
+        assert_eq!(status, 400);
+        let (status, _, _) = raw_http_with_body(
+            addr,
+            "POST",
+            "/api/bans",
+            &json_headers,
+            r#"{"ip":"127.0.0.1","scope":"all_nodes","reason":"x"}"#,
+        )
+        .await;
+        assert_eq!(status, 400);
+        let (status, _, _) = raw_http_with_body(
+            addr,
+            "POST",
+            "/api/bans",
+            &json_headers,
+            r#"{"ip":"203.0.113.203","scope":"bogus","reason":"x"}"#,
+        )
+        .await;
+        assert_eq!(status, 400);
+        let (status, _, _) =
+            raw_http_with_body(addr, "POST", "/api/bans", &json_headers, "{bad").await;
+        assert_eq!(status, 400);
+
+        // 409: IP em allowlist.
+        let (status, _, _) = raw_http_with_body(
+            addr,
+            "POST",
+            "/api/bans",
+            &json_headers,
+            r#"{"ip":"198.51.100.201","scope":"all_nodes","reason":"x"}"#,
+        )
+        .await;
+        assert_eq!(status, 409);
+
+        // Listagem e filtro por escopo.
+        let (status, _, body) = raw_http(addr, "GET", "/api/bans", &[]).await;
+        assert_eq!(status, 200);
+        let list: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 2);
+        let (status, _, body) = raw_http(
+            addr,
+            "GET",
+            "/api/bans?scope=public_nodes&active_only=true",
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200);
+        let list: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(list.as_array().unwrap().len(), 1);
+        assert_eq!(list[0]["ip"], "203.0.113.201");
+
+        // Sync: public recebe PublicNodes + AllNodes; private só AllNodes.
+        let (status, _, body) = raw_http(addr, "GET", "/api/bans/sync?exposure=public", &[]).await;
+        assert_eq!(status, 200);
+        let delta: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(delta["version"], 2);
+        assert_eq!(delta["bans"].as_array().unwrap().len(), 2);
+        let (status, _, body) = raw_http(
+            addr,
+            "GET",
+            "/api/bans/sync?exposure=private&since_version=1",
+            &[],
+        )
+        .await;
+        assert_eq!(status, 200);
+        let delta: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(delta["bans"].as_array().unwrap().len(), 1);
+        assert_eq!(delta["bans"][0]["ip"], "203.0.113.202");
+
+        // DELETE e POST unban: 200 e 404 para IP sem ban.
+        let (status, _, body) = raw_http(addr, "DELETE", "/api/bans/203.0.113.201", &[]).await;
+        assert_eq!(status, 200);
+        let revoked: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(revoked["active"], false);
+        assert_eq!(revoked["version"], 3);
+        let (status, _, _) = raw_http(addr, "DELETE", "/api/bans/203.0.113.250", &[]).await;
+        assert_eq!(status, 404);
+        let (status, _, body) = raw_http(addr, "POST", "/api/bans/203.0.113.202/unban", &[]).await;
+        assert_eq!(status, 200);
+        let revoked: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(revoked["active"], false);
+        let (status, _, _) = raw_http(addr, "POST", "/api/bans/203.0.113.251/unban", &[]).await;
+        assert_eq!(status, 404);
+        let (status, _, _) = raw_http(addr, "POST", "/api/bans/not-an-ip/unban", &[]).await;
+        assert_eq!(status, 400);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_ban_sync_pushes_only_to_matching_exposure() {
+        let state = AppState::new(
+            Storage::open_in_memory().unwrap(),
+            None,
+            "/nonexistent/web/dist".into(),
+            false,
+            Arc::new(artha_common::ThreatIntelDb::empty()),
+            false,
+        );
+        let router = build_router(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let base_ws = format!("ws://{addr}");
+
+        let mut pub_dev = test_device_info("public-pc");
+        pub_dev.exposure = NodeExposure::Public;
+        let mut priv_dev = test_device_info("private-pc");
+        priv_dev.exposure = NodeExposure::Private;
+
+        let (mut pub_ws, _) = connect_async(format!("{base_ws}/ws/agent")).await.unwrap();
+        pub_ws
+            .send(TMsg::Text(
+                serde_json::to_string(&AgentMessage::Register(pub_dev.clone()))
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let (mut priv_ws, _) = connect_async(format!("{base_ws}/ws/agent")).await.unwrap();
+        priv_ws
+            .send(TMsg::Text(
+                serde_json::to_string(&AgentMessage::Register(priv_dev.clone()))
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        for _ in 0..80 {
+            if state.list_devices().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        state
+            .create_manual_ban("203.0.113.210", BanScope::PublicNodes, Some(300), "scan")
+            .unwrap();
+
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(2), pub_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let parsed: HubMessage = serde_json::from_str(msg.into_text().unwrap().as_str()).unwrap();
+        match parsed {
+            HubMessage::BanSync(delta) => {
+                assert_eq!(delta.bans.len(), 1);
+                assert_eq!(delta.bans[0].ip, "203.0.113.210");
+                assert_eq!(delta.bans[0].scope, BanScope::PublicNodes);
+            }
+        }
+
+        // Agente privado não recebe ban de escopo PublicNodes.
+        let private_msg =
+            tokio::time::timeout(std::time::Duration::from_millis(250), priv_ws.next()).await;
+        assert!(
+            private_msg.is_err(),
+            "private agent must not receive public ban"
+        );
+
+        // BanSyncRequest com device_id divergente é ignorado.
+        let spoof = AgentMessage::BanSyncRequest {
+            device_id: "other-pc".into(),
+            since_version: 0,
+        };
+        pub_ws
+            .send(TMsg::Text(serde_json::to_string(&spoof).unwrap().into()))
+            .await
+            .unwrap();
+        let spoof_reply =
+            tokio::time::timeout(std::time::Duration::from_millis(250), pub_ws.next()).await;
+        assert!(
+            spoof_reply.is_err(),
+            "spoofed BanSyncRequest must be ignored"
+        );
+
+        // Com o device_id correto recebe o delta solicitado.
+        let request = AgentMessage::BanSyncRequest {
+            device_id: "public-pc".into(),
+            since_version: 0,
+        };
+        pub_ws
+            .send(TMsg::Text(serde_json::to_string(&request).unwrap().into()))
+            .await
+            .unwrap();
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(2), pub_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let parsed: HubMessage = serde_json::from_str(msg.into_text().unwrap().as_str()).unwrap();
+        match parsed {
+            HubMessage::BanSync(delta) => {
+                assert_eq!(delta.bans.len(), 1);
+                assert_eq!(delta.version, 1);
+            }
+        }
+
+        let _ = pub_ws.close(None).await;
+        let _ = priv_ws.close(None).await;
         server_task.abort();
     }
 }

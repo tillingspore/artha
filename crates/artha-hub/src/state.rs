@@ -1,17 +1,20 @@
+use crate::bans::{BanError, BanStore};
 use crate::cloudflare::CloudflarePolicy;
 use crate::enrichment::RdnsCache;
 use crate::lan_map::{CrossNodeArpConflict, LanMapStore};
 use crate::notifier::DesktopNotifier;
 use crate::reputation::{
-    AllowlistPreviewError, ReputationStore, MAX_REPUTATION_ENTRIES, MAX_TRACKED_ALERTS,
+    normalize_source_ip, AllowlistPreviewError, ReputationStore, MAX_REPUTATION_ENTRIES,
+    MAX_TRACKED_ALERTS,
 };
 use crate::storage::{Storage, MAX_IP_REPUTATION_EVENTS};
+use artha_common::config::NodeExposure;
 use artha_common::detector::DeviceEngine;
 use artha_common::ThreatIntelDb;
 use artha_common::{
-    ActiveConnection, AlertKind, AlertSeverity, DashboardEvent, DeviceInfo, FlowDirection,
-    HubStats, IpReputationEntry, IpReputationEvent, IpReputationTier, IpScope, LanSubnetMap,
-    PeerHint, ProcessCategory, SecurityAlert, TelemetryBatch,
+    ActiveConnection, AlertKind, AlertSeverity, BanScope, BanSource, BanSyncDelta, DashboardEvent,
+    DeviceInfo, FlowDirection, HubStats, IpReputationEntry, IpReputationEvent, IpReputationTier,
+    IpScope, LanSubnetMap, NetworkBan, PeerHint, ProcessCategory, SecurityAlert, TelemetryBatch,
 };
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
@@ -67,6 +70,8 @@ pub struct AppState {
     engines: RwLock<HashMap<String, DeviceEngine>>,
     alerts: RwLock<HashMap<String, SecurityAlert>>,
     reputation: Mutex<ReputationStore>,
+    bans: Mutex<BanStore>,
+    pub ban_tx: broadcast::Sender<NetworkBan>,
     /// Um lock por dispositivo: serializa `process_telemetry` do mesmo device para que a
     /// ordem de `event_count` entre lotes concorrentes não quebre a deduplicação.
     device_telemetry_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
@@ -122,6 +127,15 @@ impl AppState {
             alerts_map.insert(a.id.clone(), a);
         }
         let reputation = reconcile_persisted_reputation(&storage, MAX_REPUTATION_ENTRIES);
+        let persisted_bans = match storage.load_network_bans() {
+            Ok(bans) => bans,
+            Err(error) => {
+                warn!("Falha ao carregar bans de rede: {error}");
+                Vec::new()
+            }
+        };
+        let ban_store = BanStore::from_persisted(persisted_bans);
+        let (ban_tx, _) = broadcast::channel(256);
 
         Arc::new(Self {
             storage: Arc::new(storage),
@@ -137,6 +151,8 @@ impl AppState {
             engines: RwLock::new(HashMap::new()),
             alerts: RwLock::new(alerts_map),
             reputation: Mutex::new(reputation),
+            bans: Mutex::new(ban_store),
+            ban_tx,
             device_telemetry_locks: Mutex::new(HashMap::new()),
             active_sessions: RwLock::new(HashMap::new()),
             next_session_id: AtomicU64::new(0),
@@ -406,21 +422,57 @@ impl AppState {
     /// do motor fica ativo durante a escrita para que outra operação não grave um snapshot
     /// antigo por cima.
     fn record_reputation(&self, alert: &SecurityAlert) {
-        let mut store = self.reputation.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(update) = store.prepare_alert(alert) else {
-            return;
-        };
-        let result = self.storage.record_ip_reputation_update(
-            &update.entry,
-            &update.event,
-            (&update.alert_id, update.event_count, update.touched),
-            update.evicted_ip.as_deref(),
-            MAX_IP_REPUTATION_EVENTS,
-            MAX_TRACKED_ALERTS as i64,
-        );
-        match result {
-            Ok(_) => store.apply_update(update),
-            Err(e) => warn!("Falha ao persistir reputação de {}: {e}", update.entry.ip),
+        // Hierarquia de locks: nunca segurar `devices` ao travar `reputation`/`bans`.
+        let (origin_exposure, origin_subnets) = self
+            .devices
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&alert.device_id)
+            .map(|device| (device.exposure, device.subnets.clone()))
+            .unwrap_or((NodeExposure::Auto, Vec::new()));
+        let mut auto_ban_ip: Option<(String, IpReputationTier)> = None;
+        {
+            let mut store = self.reputation.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(update) = store.prepare_alert(alert) else {
+                return;
+            };
+            let entry = update.entry.clone();
+            let result = self.storage.record_ip_reputation_update(
+                &update.entry,
+                &update.event,
+                (&update.alert_id, update.event_count, update.touched),
+                update.evicted_ip.as_deref(),
+                MAX_IP_REPUTATION_EVENTS,
+                MAX_TRACKED_ALERTS as i64,
+            );
+            match result {
+                Ok(_) => {
+                    store.apply_update(update);
+                    if !entry.allowlisted
+                        && matches!(
+                            entry.tier,
+                            IpReputationTier::Hostile | IpReputationTier::Banned
+                        )
+                    {
+                        auto_ban_ip = Some((entry.ip, entry.tier));
+                    }
+                }
+                Err(e) => warn!("Falha ao persistir reputação de {}: {e}", entry.ip),
+            }
+        }
+        if let Some((ip, tier)) = auto_ban_ip {
+            let reason = format!("reputação {} atingida", tier.as_str());
+            if let Err(error) = self.escalate_progressive_ban(
+                &ip,
+                Some(alert.device_id.clone()),
+                origin_exposure,
+                &origin_subnets,
+                BanSource::Auto,
+                None,
+                reason,
+            ) {
+                warn!("Falha ao aplicar ban automático para {ip}: {error}");
+            }
         }
     }
 
@@ -470,13 +522,213 @@ impl AppState {
                     SetAllowlistError::CapacityFull(message)
                 }
             })?;
+        let now = Utc::now();
+        // Hierarquia: reputation -> bans -> storage.conn.
+        let mut bans_guard = None;
+        let mut pending_ban_revoke: Option<NetworkBan> = None;
+        if allowlisted {
+            let bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
+            if bans.get(&entry.ip).is_some_and(|ban| ban.active) {
+                pending_ban_revoke = Some(bans.preview_unban(&entry.ip, now).map_err(|error| {
+                    SetAllowlistError::Storage(format!("falha ao revogar ban: {error}"))
+                })?);
+            }
+            bans_guard = Some(bans);
+        }
         self.storage
-            .upsert_ip_reputation_with_eviction(&entry, evicted_ip.as_deref())
+            .upsert_ip_reputation_and_optional_ban(
+                &entry,
+                evicted_ip.as_deref(),
+                pending_ban_revoke.as_ref(),
+            )
             .map_err(|e| {
-                SetAllowlistError::Storage(format!("falha ao persistir reputação: {e}"))
+                SetAllowlistError::Storage(format!("falha ao persistir reputação/ban: {e}"))
             })?;
+        let mut revoked_ban = None;
+        if let (Some(ban), Some(bans)) = (pending_ban_revoke, bans_guard.as_mut()) {
+            bans.commit_ban(ban.clone());
+            revoked_ban = Some(ban);
+        }
         store.commit_entry(entry.clone(), evicted_ip);
+        drop(bans_guard);
+        drop(store);
+        if let Some(ban) = revoked_ban {
+            self.publish_ban(ban);
+        }
         Ok(entry)
+    }
+
+    pub fn list_bans(
+        &self,
+        active_only: bool,
+        scope: Option<&BanScope>,
+        limit: Option<usize>,
+    ) -> Vec<NetworkBan> {
+        self.bans.lock().unwrap_or_else(|e| e.into_inner()).list(
+            active_only,
+            scope,
+            limit,
+            Utc::now(),
+        )
+    }
+
+    pub fn ban_sync_for_device(&self, device_id: &str, since_version: u64) -> BanSyncDelta {
+        let (exposure, subnets) = self
+            .devices
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(device_id)
+            .map(|device| (device.exposure, device.subnets.clone()))
+            .unwrap_or((NodeExposure::Auto, Vec::new()));
+        self.ban_sync_query(since_version, exposure, &subnets)
+    }
+
+    pub fn ban_sync_query(
+        &self,
+        since_version: u64,
+        exposure: NodeExposure,
+        subnets: &[String],
+    ) -> BanSyncDelta {
+        self.bans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sync_since(since_version, exposure, subnets, Utc::now())
+    }
+
+    fn publish_ban(&self, ban: NetworkBan) {
+        let _ = self.ban_tx.send(ban.clone());
+        let _ = self.tx.send(DashboardEvent::BanUpsert(ban));
+    }
+
+    pub fn create_manual_ban(
+        &self,
+        ip: &str,
+        scope: BanScope,
+        duration_secs: Option<u64>,
+        reason: &str,
+    ) -> Result<NetworkBan, BanError> {
+        let normalized = normalize_source_ip(ip)
+            .ok_or_else(|| BanError::InvalidInput(format!("IP inválido ou não suportado: {ip}")))?;
+        let reputation = self.reputation.lock().unwrap_or_else(|e| e.into_inner());
+        if reputation
+            .get(&normalized)
+            .is_some_and(|entry| entry.allowlisted)
+        {
+            return Err(BanError::Allowlisted(format!(
+                "IP em allowlist não pode ser banido: {normalized}"
+            )));
+        }
+        let mut bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
+        let ban = bans.preview_manual_ban(&normalized, scope, duration_secs, reason, Utc::now())?;
+        self.storage
+            .upsert_network_ban(&ban)
+            .map_err(|e| BanError::Storage(format!("falha ao persistir ban: {e}")))?;
+        bans.commit_ban(ban.clone());
+        drop(bans);
+        drop(reputation);
+        self.publish_ban(ban.clone());
+        Ok(ban)
+    }
+
+    pub fn unban_ip(&self, ip: &str) -> Result<NetworkBan, BanError> {
+        let mut bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
+        let ban = bans.preview_unban(ip, Utc::now())?;
+        self.storage
+            .upsert_network_ban(&ban)
+            .map_err(|e| BanError::Storage(format!("falha ao persistir revogação: {e}")))?;
+        bans.commit_ban(ban.clone());
+        drop(bans);
+        self.publish_ban(ban.clone());
+        Ok(ban)
+    }
+
+    pub fn report_local_block(
+        &self,
+        device_id: &str,
+        ip: &str,
+        duration_secs: u64,
+        reason: &str,
+        _timestamp: chrono::DateTime<Utc>,
+    ) -> Result<Option<NetworkBan>, BanError> {
+        let normalized = normalize_source_ip(ip)
+            .ok_or_else(|| BanError::InvalidInput(format!("IP inválido ou não suportado: {ip}")))?;
+        let (exposure, subnets) = self
+            .devices
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(device_id)
+            .map(|device| (device.exposure, device.subnets.clone()))
+            .unwrap_or((NodeExposure::Auto, Vec::new()));
+        self.apply_progressive_ban(
+            &normalized,
+            Some(device_id.to_string()),
+            exposure,
+            &subnets,
+            BanSource::NodeLocal,
+            Some(duration_secs),
+            reason.to_string(),
+            Utc::now(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_progressive_ban(
+        &self,
+        ip: &str,
+        origin_device_id: Option<String>,
+        exposure: NodeExposure,
+        subnets: &[String],
+        source: BanSource,
+        min_duration_secs: Option<u64>,
+        reason: String,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<Option<NetworkBan>, BanError> {
+        let reputation = self.reputation.lock().unwrap_or_else(|e| e.into_inner());
+        if reputation.get(ip).is_some_and(|entry| entry.allowlisted) {
+            return Ok(None);
+        }
+        let mut bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
+        let ban = bans.preview_progressive_ban(
+            ip,
+            origin_device_id,
+            exposure,
+            subnets,
+            source,
+            min_duration_secs,
+            reason,
+            now,
+        )?;
+        self.storage
+            .upsert_network_ban(&ban)
+            .map_err(|e| BanError::Storage(format!("falha ao persistir ban: {e}")))?;
+        bans.commit_ban(ban.clone());
+        drop(bans);
+        drop(reputation);
+        self.publish_ban(ban.clone());
+        Ok(Some(ban))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn escalate_progressive_ban(
+        &self,
+        ip: &str,
+        origin_device_id: Option<String>,
+        exposure: NodeExposure,
+        subnets: &[String],
+        source: BanSource,
+        min_duration_secs: Option<u64>,
+        reason: String,
+    ) -> Result<Option<NetworkBan>, BanError> {
+        self.apply_progressive_ban(
+            ip,
+            origin_device_id,
+            exposure,
+            subnets,
+            source,
+            min_duration_secs,
+            reason,
+            Utc::now(),
+        )
     }
 
     #[cfg(test)]
@@ -641,6 +893,7 @@ impl AppState {
             connections: self.list_connections(None),
             alerts: self.list_alerts(None),
             lan_map: self.lan_map(),
+            bans: self.list_bans(true, None, None),
             stats: self.compute_stats(),
         }
     }
@@ -965,5 +1218,157 @@ mod tests {
             1
         );
         drop(held);
+    }
+
+    fn device_with_exposure(id: &str, exposure: NodeExposure, subnets: Vec<String>) -> DeviceInfo {
+        let mut info = device(id);
+        info.exposure = exposure;
+        info.subnets = subnets;
+        info
+    }
+
+    #[test]
+    fn ban_persist_failure_leaves_memory_unchanged() {
+        let state = new_state(Storage::open_in_memory().unwrap());
+        let ip = "198.51.100.140";
+        state
+            .storage
+            .execute_sql_for_test("DROP TABLE network_bans")
+            .unwrap();
+        let result = state.create_manual_ban(ip, BanScope::PublicNodes, Some(300), "manual");
+        assert!(matches!(result, Err(BanError::Storage(_))));
+        assert!(state.list_bans(false, None, None).is_empty());
+        assert!(state.storage.load_network_bans().is_err());
+    }
+
+    #[test]
+    fn unban_persist_failure_leaves_ban_active() {
+        let state = new_state(Storage::open_in_memory().unwrap());
+        let ip = "198.51.100.141";
+        state
+            .create_manual_ban(ip, BanScope::AllNodes, Some(300), "manual")
+            .unwrap();
+        state
+            .storage
+            .execute_sql_for_test("DROP TABLE network_bans")
+            .unwrap();
+        let result = state.unban_ip(ip);
+        assert!(matches!(result, Err(BanError::Storage(_))));
+        let bans = state.list_bans(false, None, None);
+        assert_eq!(bans.len(), 1);
+        assert!(bans[0].active);
+    }
+
+    #[test]
+    fn allowlist_blocks_manual_ban_and_revokes_active_ban() {
+        let state = new_state(Storage::open_in_memory().unwrap());
+        let ip = "198.51.100.142";
+        state.set_ip_allowlist(ip, true, None).unwrap();
+        let blocked = state.create_manual_ban(ip, BanScope::AllNodes, None, "x");
+        assert!(matches!(blocked, Err(BanError::Allowlisted(_))));
+        assert!(state.list_bans(false, None, None).is_empty());
+
+        let other = "198.51.100.143";
+        let ban = state
+            .create_manual_ban(other, BanScope::PublicNodes, Some(600), "x")
+            .unwrap();
+        assert!(ban.active);
+        state.set_ip_allowlist(other, true, None).unwrap();
+        let bans = state.list_bans(false, None, None);
+        let revoked = bans.iter().find(|b| b.ip == other).unwrap();
+        assert!(!revoked.active);
+        assert!(state.list_bans(true, None, None).is_empty());
+        let persisted = state.storage.load_network_bans().unwrap();
+        assert!(persisted.iter().any(|b| b.ip == other && !b.active));
+    }
+
+    #[test]
+    fn local_block_report_escalates_progressively() {
+        let state = new_state(Storage::open_in_memory().unwrap());
+        state.register_device(device_with_exposure(
+            "local-pc",
+            NodeExposure::Public,
+            vec![],
+        ));
+        let ip = "203.0.113.150";
+        let now = Utc::now();
+        let before = Utc::now();
+        let first = state
+            .report_local_block("local-pc", ip, 60, "scan", now)
+            .unwrap()
+            .unwrap();
+        let after = Utc::now();
+        assert_eq!(first.offense_count, 1);
+        assert_eq!(first.source, BanSource::NodeLocal);
+        assert_eq!(first.scope, BanScope::PublicNodes);
+        let first_exp = first.expires_at.unwrap();
+        assert!(
+            first_exp >= before + chrono::Duration::seconds(300)
+                && first_exp <= after + chrono::Duration::seconds(300)
+        );
+        let before2 = Utc::now();
+        let second = state
+            .report_local_block("local-pc", ip, 60, "scan", now)
+            .unwrap()
+            .unwrap();
+        let after2 = Utc::now();
+        assert_eq!(second.offense_count, 2);
+        let second_exp = second.expires_at.unwrap();
+        assert!(
+            second_exp >= before2 + chrono::Duration::seconds(1_800)
+                && second_exp <= after2 + chrono::Duration::seconds(1_800)
+        );
+        assert_eq!(state.storage.load_network_bans().unwrap().len(), 1);
+
+        // IP em allowlist é ignorado.
+        let allowed = "203.0.113.151";
+        state.set_ip_allowlist(allowed, true, None).unwrap();
+        let ignored = state
+            .report_local_block("local-pc", allowed, 60, "scan", now)
+            .unwrap();
+        assert!(ignored.is_none());
+    }
+
+    #[test]
+    fn hostile_and_banned_reputation_create_scoped_auto_bans() {
+        let state = new_state(Storage::open_in_memory().unwrap());
+        state.register_device(device_with_exposure(
+            "rep-dev",
+            NodeExposure::Public,
+            vec!["192.168.1.0/24".into()],
+        ));
+        let ip = "203.0.113.160";
+        state.upsert_alert(rep_alert("auto-a1", ip, AlertSeverity::Critical, 1));
+        assert!(state.list_bans(false, None, None).is_empty());
+        state.upsert_alert(rep_alert("auto-a2", ip, AlertSeverity::Critical, 1));
+        let bans = state.list_bans(true, None, None);
+        assert_eq!(bans.len(), 1);
+        assert_eq!(bans[0].source, BanSource::Auto);
+        assert_eq!(bans[0].scope, BanScope::PublicNodes);
+        assert_eq!(bans[0].offense_count, 1);
+        assert_eq!(bans[0].origin_device_id.as_deref(), Some("rep-dev"));
+        state.upsert_alert(rep_alert("auto-a3", ip, AlertSeverity::Critical, 1));
+        let bans = state.list_bans(true, None, None);
+        assert_eq!(bans.len(), 1);
+        assert_eq!(bans[0].offense_count, 2);
+    }
+
+    #[test]
+    fn allowlist_rolls_back_reputation_when_ban_revocation_persist_fails() {
+        let state = new_state(Storage::open_in_memory().unwrap());
+        let ip = "203.0.113.170";
+        state
+            .create_manual_ban(ip, BanScope::PublicNodes, Some(300), "scan")
+            .unwrap();
+        state
+            .storage
+            .execute_sql_for_test("DROP TABLE network_bans")
+            .unwrap();
+
+        let err = state.set_ip_allowlist(ip, true, Some("should rollback".into()));
+        assert!(matches!(err, Err(SetAllowlistError::Storage(_))));
+        assert!(state.reputation_detail(ip, 10).unwrap().is_none());
+        assert!(state.storage.load_ip_reputations().unwrap().is_empty());
+        assert!(state.list_bans(true, None, None).iter().any(|b| b.ip == ip));
     }
 }
