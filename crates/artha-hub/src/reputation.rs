@@ -1,0 +1,604 @@
+//! Motor determinístico de reputação de IPs de origem.
+//!
+//! Regras principais:
+//! - Alertas sem `source_ip`, com IP inválido, loopback ou não especificado são ignorados.
+//! - Um alerta contribui para o score somente quando o `event_count` observado é maior que
+//!   o último `event_count` já contabilizado para o mesmo `alert.id`. Reemissões e updates
+//!   (ex.: rDNS) com o mesmo contador não somam de novo.
+//! - Cada contribuição soma `base(severidade)` mais `+20` quando o dispositivo que reportou
+//!   ainda não está em `distinct_devices` e a lista não está vazia (ou seja, a partir do
+//!   segundo dispositivo distinto que reporta o mesmo IP).
+//! - `total_alerts` cresce pelo número de novas ocorrências (`event_count - último_contado`).
+//! - `score` satura em [`MAX_SCORE`]. O `score_delta` registrado no evento é o valor nominal
+//!   da contribuição, mesmo quando o teto já foi atingido.
+//! - IPs em allowlist continuam acumulando score, mas o tier fica sempre `Clean`.
+
+use artha_common::classifier::normalize_ip_str;
+use artha_common::{
+    AlertKind, AlertSeverity, IpReputationEntry, IpReputationEvent, IpReputationTier, SecurityAlert,
+};
+use chrono::{DateTime, Utc};
+use std::collections::HashMap;
+use std::net::IpAddr;
+
+/// Limite de alertas acompanhados pelo mapa de deduplicação.
+const MAX_TRACKED_ALERTS: usize = 10_000;
+const MAX_RECENT_KINDS: usize = 10;
+const MAX_SCORE: u32 = 1000;
+const CROSS_DEVICE_BONUS: u32 = 20;
+
+#[derive(Debug, Clone, Copy)]
+struct TrackedAlert {
+    /// Último `event_count` já contabilizado para o alerta.
+    count: u64,
+    /// Sequência da última atualização, usada para remover o menos recente.
+    touched: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct ReputationStore {
+    entries: HashMap<String, IpReputationEntry>,
+    tracked_alerts: HashMap<String, TrackedAlert>,
+    sequence: u64,
+}
+
+fn severity_base(severity: AlertSeverity) -> u32 {
+    match severity {
+        AlertSeverity::Low => 5,
+        AlertSeverity::Medium => 15,
+        AlertSeverity::High => 30,
+        AlertSeverity::Critical => 50,
+    }
+}
+
+/// Mapeia score para tier. Allowlist sempre resulta em `Clean`.
+pub fn tier_for(score: u32, allowlisted: bool) -> IpReputationTier {
+    if allowlisted {
+        return IpReputationTier::Clean;
+    }
+    match score {
+        0 => IpReputationTier::Clean,
+        1..=25 => IpReputationTier::Observed,
+        26..=69 => IpReputationTier::Suspicious,
+        70..=149 => IpReputationTier::Hostile,
+        _ => IpReputationTier::Banned,
+    }
+}
+
+/// Normaliza um IP de origem e descarta valores inválidos, loopback e não especificados.
+/// Retorna `None` quando o IP não deve gerar nem receber reputação.
+pub fn normalize_source_ip(raw: &str) -> Option<String> {
+    let normalized = normalize_ip_str(raw.trim());
+    let ip: IpAddr = normalized.parse().ok()?;
+    if ip.is_loopback() || ip.is_unspecified() {
+        return None;
+    }
+    Some(normalized)
+}
+
+fn normalize_source(raw: Option<&str>) -> Option<String> {
+    normalize_source_ip(raw?)
+}
+
+fn push_recent_kind(kinds: &mut Vec<AlertKind>, kind: AlertKind) {
+    kinds.retain(|existing| *existing != kind);
+    kinds.insert(0, kind);
+    kinds.truncate(MAX_RECENT_KINDS);
+}
+
+impl ReputationStore {
+    pub fn from_entries(entries: Vec<IpReputationEntry>) -> Self {
+        let entries = entries
+            .into_iter()
+            .map(|entry| (entry.ip.clone(), entry))
+            .collect();
+        Self {
+            entries,
+            tracked_alerts: HashMap::new(),
+            sequence: 0,
+        }
+    }
+
+    fn next_sequence(&mut self) -> u64 {
+        self.sequence += 1;
+        self.sequence
+    }
+
+    /// Registra um alerta. Retorna a entrada atualizada e o evento gerado, ou `None` quando
+    /// o alerta não contribui (sem IP utilizável ou sem incremento de `event_count`).
+    pub fn record_alert(
+        &mut self,
+        alert: &SecurityAlert,
+    ) -> Option<(IpReputationEntry, IpReputationEvent)> {
+        let ip = normalize_source(alert.source_ip.as_deref())?;
+        let last_count = self.tracked_alerts.get(&alert.id).map_or(0, |t| t.count);
+        if alert.event_count <= last_count {
+            return None;
+        }
+        let new_occurrences = alert.event_count - last_count;
+        let sequence = self.next_sequence();
+
+        let entry = self
+            .entries
+            .entry(ip.clone())
+            .or_insert_with(|| IpReputationEntry {
+                ip: ip.clone(),
+                score: 0,
+                tier: IpReputationTier::Clean,
+                total_alerts: 0,
+                distinct_devices: Vec::new(),
+                recent_kinds: Vec::new(),
+                first_seen: alert.first_seen,
+                last_seen: alert.last_seen,
+                allowlisted: false,
+                notes: None,
+            });
+
+        let cross_device = !entry.distinct_devices.is_empty()
+            && !entry.distinct_devices.contains(&alert.device_id);
+        let bonus = if cross_device { CROSS_DEVICE_BONUS } else { 0 };
+        let score_delta = severity_base(alert.severity) + bonus;
+
+        entry.score = entry.score.saturating_add(score_delta).min(MAX_SCORE);
+        entry.total_alerts = entry.total_alerts.saturating_add(new_occurrences);
+        if !entry.distinct_devices.contains(&alert.device_id) {
+            entry.distinct_devices.push(alert.device_id.clone());
+        }
+        push_recent_kind(&mut entry.recent_kinds, alert.kind);
+        entry.first_seen = entry.first_seen.min(alert.first_seen);
+        entry.last_seen = entry.last_seen.max(alert.last_seen);
+        entry.tier = tier_for(entry.score, entry.allowlisted);
+        let snapshot = entry.clone();
+
+        self.tracked_alerts.insert(
+            alert.id.clone(),
+            TrackedAlert {
+                count: alert.event_count,
+                touched: sequence,
+            },
+        );
+        self.evict_tracked_alerts_if_needed();
+
+        let event = IpReputationEvent {
+            id: 0,
+            ip,
+            device_id: alert.device_id.clone(),
+            alert_id: alert.id.clone(),
+            kind: alert.kind,
+            severity: alert.severity,
+            score_delta,
+            timestamp: alert.last_seen,
+        };
+        Some((snapshot, event))
+    }
+
+    fn evict_tracked_alerts_if_needed(&mut self) {
+        if self.tracked_alerts.len() <= MAX_TRACKED_ALERTS {
+            return;
+        }
+        let oldest = self
+            .tracked_alerts
+            .iter()
+            .min_by_key(|(_, tracked)| tracked.touched)
+            .map(|(id, _)| id.clone());
+        if let Some(id) = oldest {
+            self.tracked_alerts.remove(&id);
+        }
+    }
+
+    /// Lista entradas filtradas por tier, ordenadas por `score DESC, last_seen DESC`.
+    pub fn list(
+        &self,
+        tier: Option<IpReputationTier>,
+        limit: Option<usize>,
+    ) -> Vec<IpReputationEntry> {
+        let mut out: Vec<IpReputationEntry> = self
+            .entries
+            .values()
+            .filter(|entry| match tier {
+                Some(wanted) => entry.tier == wanted,
+                None => true,
+            })
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| b.last_seen.cmp(&a.last_seen))
+                .then_with(|| a.ip.cmp(&b.ip))
+        });
+        if let Some(limit) = limit {
+            out.truncate(limit);
+        }
+        out
+    }
+
+    pub fn get(&self, ip: &str) -> Option<IpReputationEntry> {
+        let normalized = normalize_ip_str(ip.trim());
+        self.entries.get(&normalized).cloned()
+    }
+
+    /// Marca ou desmarca o IP da allowlist. Cria entrada `Clean` com score 0 se o IP
+    /// ainda não existir. `last_seen` não é alterado. Em `notes`, `None` preserva as notas
+    /// existentes e `Some("")` (após trim) as remove.
+    pub fn set_allowlist(
+        &mut self,
+        ip: &str,
+        allowlisted: bool,
+        notes: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<IpReputationEntry, String> {
+        let trimmed = ip.trim();
+        if trimmed.is_empty() {
+            return Err("IP vazio".into());
+        }
+        let normalized = normalize_source(Some(trimmed))
+            .ok_or_else(|| format!("IP inválido ou não suportado: {trimmed}"))?;
+
+        let entry = self
+            .entries
+            .entry(normalized.clone())
+            .or_insert_with(|| IpReputationEntry {
+                ip: normalized,
+                score: 0,
+                tier: IpReputationTier::Clean,
+                total_alerts: 0,
+                distinct_devices: Vec::new(),
+                recent_kinds: Vec::new(),
+                first_seen: now,
+                last_seen: now,
+                allowlisted: false,
+                notes: None,
+            });
+        entry.allowlisted = allowlisted;
+        if let Some(notes) = notes {
+            let trimmed_notes = notes.trim();
+            entry.notes = if trimmed_notes.is_empty() {
+                None
+            } else {
+                Some(trimmed_notes.to_string())
+            };
+        }
+        entry.tier = tier_for(entry.score, allowlisted);
+        Ok(entry.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn alert(
+        id: &str,
+        device: &str,
+        source_ip: Option<&str>,
+        severity: AlertSeverity,
+        kind: AlertKind,
+        event_count: u64,
+    ) -> SecurityAlert {
+        let now = Utc::now();
+        SecurityAlert {
+            id: id.into(),
+            device_id: device.into(),
+            device_name: device.into(),
+            kind,
+            severity,
+            title: "t".into(),
+            description: "d".into(),
+            source_ip: source_ip.map(str::to_string),
+            source_rdns: None,
+            process_name: None,
+            evidence: json!({}),
+            event_count,
+            first_seen: now,
+            last_seen: now,
+            acknowledged: false,
+        }
+    }
+
+    fn simple(id: &str, ip: &str, severity: AlertSeverity) -> SecurityAlert {
+        alert(id, "dev-1", Some(ip), severity, AlertKind::PortScan, 1)
+    }
+
+    #[test]
+    fn ignores_loopback_unspecified_missing_and_invalid_sources() {
+        let mut store = ReputationStore::default();
+        let cases: [Option<&str>; 8] = [
+            None,
+            Some("not-an-ip"),
+            Some(""),
+            Some("127.0.0.1"),
+            Some("::1"),
+            Some("::ffff:127.0.0.1"),
+            Some("0.0.0.0"),
+            Some("::"),
+        ];
+        for (idx, source) in cases.iter().enumerate() {
+            let a = alert(
+                &format!("a-{idx}"),
+                "dev-1",
+                *source,
+                AlertSeverity::Critical,
+                AlertKind::PortScan,
+                1,
+            );
+            assert!(store.record_alert(&a).is_none(), "source {source:?}");
+        }
+        assert!(store.list(None, None).is_empty());
+    }
+
+    #[test]
+    fn normalizes_ipv4_mapped_addresses() {
+        let mut store = ReputationStore::default();
+        let a = simple("a-1", "::ffff:198.51.100.7", AlertSeverity::Low);
+        let (entry, _) = store.record_alert(&a).expect("recorded");
+        assert_eq!(entry.ip, "198.51.100.7");
+        assert!(store.get("198.51.100.7").is_some());
+        assert!(store.get("::ffff:198.51.100.7").is_some());
+    }
+
+    #[test]
+    fn score_progression_follows_severity_and_tier_thresholds() {
+        let mut store = ReputationStore::default();
+        let ip = "203.0.113.10";
+
+        let (e, ev) = store
+            .record_alert(&simple("m", ip, AlertSeverity::Medium))
+            .unwrap();
+        assert_eq!(
+            (e.score, e.tier, ev.score_delta),
+            (15, IpReputationTier::Observed, 15)
+        );
+
+        let (e, _) = store
+            .record_alert(&simple("h", ip, AlertSeverity::High))
+            .unwrap();
+        assert_eq!((e.score, e.tier), (45, IpReputationTier::Suspicious));
+
+        let (e, _) = store
+            .record_alert(&simple("c1", ip, AlertSeverity::Critical))
+            .unwrap();
+        assert_eq!((e.score, e.tier), (95, IpReputationTier::Hostile));
+
+        let (e, _) = store
+            .record_alert(&simple("c2", ip, AlertSeverity::Critical))
+            .unwrap();
+        assert_eq!((e.score, e.tier), (145, IpReputationTier::Hostile));
+
+        let (e, _) = store
+            .record_alert(&simple("c3", ip, AlertSeverity::Critical))
+            .unwrap();
+        assert_eq!((e.score, e.tier), (195, IpReputationTier::Banned));
+        assert_eq!(e.total_alerts, 5);
+    }
+
+    #[test]
+    fn tier_thresholds_boundaries() {
+        assert_eq!(tier_for(0, false), IpReputationTier::Clean);
+        assert_eq!(tier_for(1, false), IpReputationTier::Observed);
+        assert_eq!(tier_for(25, false), IpReputationTier::Observed);
+        assert_eq!(tier_for(26, false), IpReputationTier::Suspicious);
+        assert_eq!(tier_for(69, false), IpReputationTier::Suspicious);
+        assert_eq!(tier_for(70, false), IpReputationTier::Hostile);
+        assert_eq!(tier_for(149, false), IpReputationTier::Hostile);
+        assert_eq!(tier_for(150, false), IpReputationTier::Banned);
+        assert_eq!(tier_for(1000, false), IpReputationTier::Banned);
+        assert_eq!(tier_for(1000, true), IpReputationTier::Clean);
+    }
+
+    #[test]
+    fn score_is_capped_at_1000() {
+        let mut store = ReputationStore::default();
+        let ip = "198.51.100.20";
+        let mut last = None;
+        for idx in 0..30 {
+            let a = simple(&format!("c-{idx}"), ip, AlertSeverity::Critical);
+            last = store.record_alert(&a);
+        }
+        let (entry, _) = last.unwrap();
+        assert_eq!(entry.score, 1000);
+        assert_eq!(entry.tier, IpReputationTier::Banned);
+    }
+
+    #[test]
+    fn cross_device_bonus_applies_from_second_distinct_device() {
+        let mut store = ReputationStore::default();
+        let ip = "192.0.2.50";
+
+        let (e1, ev1) = store
+            .record_alert(&alert(
+                "a1",
+                "dev-1",
+                Some(ip),
+                AlertSeverity::High,
+                AlertKind::PortScan,
+                1,
+            ))
+            .unwrap();
+        assert_eq!((e1.score, ev1.score_delta), (30, 30));
+        assert_eq!(e1.distinct_devices, vec!["dev-1".to_string()]);
+
+        let (e2, ev2) = store
+            .record_alert(&alert(
+                "a2",
+                "dev-2",
+                Some(ip),
+                AlertSeverity::Low,
+                AlertKind::PortScan,
+                1,
+            ))
+            .unwrap();
+        assert_eq!(ev2.score_delta, 5 + CROSS_DEVICE_BONUS);
+        assert_eq!(e2.score, 55);
+        assert_eq!(
+            e2.distinct_devices,
+            vec!["dev-1".to_string(), "dev-2".to_string()]
+        );
+
+        // Dispositivo já conhecido não recebe bônus novamente.
+        let (e3, ev3) = store
+            .record_alert(&alert(
+                "a3",
+                "dev-1",
+                Some(ip),
+                AlertSeverity::Low,
+                AlertKind::SynFlood,
+                1,
+            ))
+            .unwrap();
+        assert_eq!(ev3.score_delta, 5);
+        assert_eq!(e3.score, 60);
+        assert_eq!(
+            e3.recent_kinds,
+            vec![AlertKind::SynFlood, AlertKind::PortScan]
+        );
+    }
+
+    #[test]
+    fn dedup_on_alert_id_and_event_count() {
+        let mut store = ReputationStore::default();
+        let ip = "198.51.100.30";
+
+        let first = store.record_alert(&simple("same", ip, AlertSeverity::Low));
+        assert_eq!(first.as_ref().map(|(e, _)| e.score), Some(5));
+
+        // Reemissão com o mesmo event_count não soma.
+        assert!(store
+            .record_alert(&simple("same", ip, AlertSeverity::Low))
+            .is_none());
+
+        // Incremento soma apenas uma vez a base da severidade.
+        let (entry, event) = store
+            .record_alert(&alert(
+                "same",
+                "dev-1",
+                Some(ip),
+                AlertSeverity::Low,
+                AlertKind::PortScan,
+                2,
+            ))
+            .unwrap();
+        assert_eq!(event.score_delta, 5);
+        assert_eq!(entry.score, 10);
+        assert_eq!(entry.total_alerts, 2);
+
+        // Salto de contagem conta as ocorrências novas, mas a pontuação uma vez.
+        let (entry, _) = store
+            .record_alert(&alert(
+                "same",
+                "dev-1",
+                Some(ip),
+                AlertSeverity::Low,
+                AlertKind::PortScan,
+                5,
+            ))
+            .unwrap();
+        assert_eq!(entry.score, 15);
+        assert_eq!(entry.total_alerts, 5);
+    }
+
+    #[test]
+    fn dedup_map_is_bounded() {
+        let mut store = ReputationStore::default();
+        for idx in 0..(MAX_TRACKED_ALERTS + 5) {
+            let a = simple(&format!("id-{idx}"), "198.51.100.40", AlertSeverity::Low);
+            store.record_alert(&a);
+        }
+        assert_eq!(store.tracked_alerts.len(), MAX_TRACKED_ALERTS);
+        // O alerta mais antigo foi removido e uma reemissão volta a contar.
+        assert!(!store.tracked_alerts.contains_key("id-0"));
+    }
+
+    #[test]
+    fn allowlist_keeps_clean_tier_and_restores_on_removal() {
+        let mut store = ReputationStore::default();
+        let ip = "198.51.100.60";
+        store.record_alert(&simple("h", ip, AlertSeverity::High));
+
+        let allowed = store
+            .set_allowlist(ip, true, Some("scanner interno".into()), Utc::now())
+            .unwrap();
+        assert_eq!(allowed.tier, IpReputationTier::Clean);
+        assert_eq!(allowed.score, 30);
+        assert_eq!(allowed.total_alerts, 1);
+        assert!(allowed.allowlisted);
+
+        // Continua acumulando score, mas o tier permanece Clean.
+        let (entry, _) = store
+            .record_alert(&simple("c", ip, AlertSeverity::Critical))
+            .unwrap();
+        assert_eq!((entry.score, entry.tier), (80, IpReputationTier::Clean));
+
+        let removed = store.set_allowlist(ip, false, None, Utc::now()).unwrap();
+        assert_eq!(removed.tier, IpReputationTier::Hostile);
+        assert_eq!(removed.notes.as_deref(), Some("scanner interno"));
+
+        let cleared = store
+            .set_allowlist(ip, false, Some("   ".into()), Utc::now())
+            .unwrap();
+        assert_eq!(cleared.notes, None);
+    }
+
+    #[test]
+    fn set_allowlist_creates_clean_entry_for_new_ip() {
+        let mut store = ReputationStore::default();
+        let now = Utc::now();
+        let entry = store.set_allowlist("192.0.2.44", true, None, now).unwrap();
+        assert_eq!(entry.score, 0);
+        assert_eq!(entry.tier, IpReputationTier::Clean);
+        assert!(entry.allowlisted);
+        assert_eq!(entry.first_seen, now);
+        assert_eq!(store.get("192.0.2.44"), Some(entry));
+    }
+
+    #[test]
+    fn set_allowlist_rejects_invalid_empty_and_loopback() {
+        let mut store = ReputationStore::default();
+        assert!(store.set_allowlist("", true, None, Utc::now()).is_err());
+        assert!(store.set_allowlist("   ", true, None, Utc::now()).is_err());
+        assert!(store
+            .set_allowlist("not-an-ip", true, None, Utc::now())
+            .is_err());
+        assert!(store
+            .set_allowlist("127.0.0.1", true, None, Utc::now())
+            .is_err());
+        assert!(store.list(None, None).is_empty());
+    }
+
+    #[test]
+    fn list_filters_orders_and_limits() {
+        let mut store = ReputationStore::default();
+        store.record_alert(&simple("a", "198.51.100.1", AlertSeverity::Low));
+        store.record_alert(&simple("b", "198.51.100.2", AlertSeverity::Critical));
+        store.record_alert(&simple("c", "198.51.100.3", AlertSeverity::Medium));
+
+        let all = store.list(None, None);
+        let ips: Vec<&str> = all.iter().map(|e| e.ip.as_str()).collect();
+        assert_eq!(ips, vec!["198.51.100.2", "198.51.100.3", "198.51.100.1"]);
+
+        let observed = store.list(Some(IpReputationTier::Observed), None);
+        assert_eq!(observed.len(), 2);
+
+        assert_eq!(store.list(None, Some(1)).len(), 1);
+    }
+
+    #[test]
+    fn from_entries_restores_state() {
+        let now = Utc::now();
+        let entry = IpReputationEntry {
+            ip: "203.0.113.77".into(),
+            score: 40,
+            tier: IpReputationTier::Suspicious,
+            total_alerts: 3,
+            distinct_devices: vec!["dev-1".into()],
+            recent_kinds: vec![AlertKind::PortScan],
+            first_seen: now,
+            last_seen: now,
+            allowlisted: false,
+            notes: None,
+        };
+        let store = ReputationStore::from_entries(vec![entry.clone()]);
+        assert_eq!(store.get("203.0.113.77"), Some(entry));
+    }
+}

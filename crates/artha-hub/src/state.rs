@@ -2,12 +2,14 @@ use crate::cloudflare::CloudflarePolicy;
 use crate::enrichment::RdnsCache;
 use crate::lan_map::{CrossNodeArpConflict, LanMapStore};
 use crate::notifier::DesktopNotifier;
+use crate::reputation::ReputationStore;
 use crate::storage::Storage;
 use artha_common::detector::DeviceEngine;
 use artha_common::ThreatIntelDb;
 use artha_common::{
     ActiveConnection, AlertKind, AlertSeverity, DashboardEvent, DeviceInfo, FlowDirection,
-    HubStats, IpScope, LanSubnetMap, PeerHint, ProcessCategory, SecurityAlert, TelemetryBatch,
+    HubStats, IpReputationEntry, IpReputationEvent, IpReputationTier, IpScope, LanSubnetMap,
+    PeerHint, ProcessCategory, SecurityAlert, TelemetryBatch,
 };
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
@@ -31,6 +33,7 @@ pub struct AppState {
     devices: RwLock<HashMap<String, DeviceInfo>>,
     engines: RwLock<HashMap<String, DeviceEngine>>,
     alerts: RwLock<HashMap<String, SecurityAlert>>,
+    reputation: Mutex<ReputationStore>,
     active_sessions: RwLock<HashMap<String, u64>>,
     next_session_id: AtomicU64,
 }
@@ -82,6 +85,8 @@ impl AppState {
         for a in loaded_alerts {
             alerts_map.insert(a.id.clone(), a);
         }
+        let reputation =
+            ReputationStore::from_entries(storage.load_ip_reputations().unwrap_or_default());
 
         Arc::new(Self {
             storage: Arc::new(storage),
@@ -96,6 +101,7 @@ impl AppState {
             devices: RwLock::new(devices_map),
             engines: RwLock::new(HashMap::new()),
             alerts: RwLock::new(alerts_map),
+            reputation: Mutex::new(reputation),
             active_sessions: RwLock::new(HashMap::new()),
             next_session_id: AtomicU64::new(0),
         })
@@ -321,6 +327,9 @@ impl AppState {
         if let Err(e) = self.storage.upsert_alert(&alert) {
             warn!("Falha ao persistir alerta {}: {e}", alert.id);
         }
+        if alert.source_ip.is_some() {
+            self.record_reputation(&alert);
+        }
         {
             let mut alerts = self.alerts.write().unwrap_or_else(|e| e.into_inner());
             alerts.insert(alert.id.clone(), alert.clone());
@@ -335,6 +344,66 @@ impl AppState {
             }
         }
         let _ = self.tx.send(DashboardEvent::AlertUpsert(alert));
+    }
+
+    /// Atualiza a reputação do IP de origem do alerta e persiste a mudança. A trava do
+    /// motor fica ativa durante a escrita para que um alerta concorrente não grave um
+    /// snapshot antigo por cima de uma mudança de allowlist.
+    fn record_reputation(&self, alert: &SecurityAlert) {
+        let mut store = self.reputation.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((entry, event)) = store.record_alert(alert) else {
+            return;
+        };
+        if let Err(e) = self.storage.upsert_ip_reputation(&entry) {
+            warn!("Falha ao persistir reputação de {}: {e}", entry.ip);
+        }
+        if let Err(e) = self.storage.append_ip_reputation_event(&event) {
+            warn!("Falha ao salvar evento de reputação de {}: {e}", entry.ip);
+        }
+    }
+
+    pub fn reputation_list(
+        &self,
+        tier: Option<IpReputationTier>,
+        limit: Option<usize>,
+    ) -> Vec<IpReputationEntry> {
+        self.reputation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .list(tier, limit)
+    }
+
+    pub fn reputation_detail(
+        &self,
+        ip: &str,
+        limit: usize,
+    ) -> Option<(IpReputationEntry, Vec<IpReputationEvent>)> {
+        let entry = self
+            .reputation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(ip)?;
+        let events = self
+            .storage
+            .list_ip_reputation_events(&entry.ip, limit)
+            .unwrap_or_default();
+        Some((entry, events))
+    }
+
+    /// Altera a allowlist de um IP e persiste o resultado. Erros de validação e de
+    /// persistência voltam como `Err`.
+    pub fn set_ip_allowlist(
+        &self,
+        ip: &str,
+        allowlisted: bool,
+        notes: Option<String>,
+    ) -> Result<IpReputationEntry, String> {
+        let mut store = self.reputation.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = store.set_allowlist(ip, allowlisted, notes, Utc::now())?;
+        self.storage
+            .upsert_ip_reputation(&entry)
+            .map_err(|e| format!("falha ao persistir reputação: {e}"))?;
+        Ok(entry)
     }
 
     fn apply_rdns_update(&self, ip: &str, rdns: String) {

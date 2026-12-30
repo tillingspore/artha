@@ -2,7 +2,7 @@ use anyhow::Result;
 use artha_common::config::{EnforcementMode, NodeExposure};
 use artha_common::{
     ActiveConnection, AlertKind, AlertSeverity, ConnectionHistoryEntry, DeviceCapabilities,
-    DeviceInfo, SecurityAlert,
+    DeviceInfo, IpReputationEntry, IpReputationEvent, IpReputationTier, SecurityAlert,
 };
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
@@ -10,6 +10,7 @@ use serde::Deserialize;
 use std::sync::Mutex;
 
 const MAX_CONNECTION_EVENTS: i64 = 10_000;
+const MAX_IP_REPUTATION_EVENTS: i64 = 10_000;
 
 pub struct Storage {
     conn: Mutex<Connection>,
@@ -103,6 +104,32 @@ impl Storage {
             );
 
             CREATE INDEX IF NOT EXISTS idx_conn_events_ts ON connection_events(id DESC);
+
+            CREATE TABLE IF NOT EXISTS ip_reputation (
+                ip TEXT PRIMARY KEY,
+                score INTEGER NOT NULL,
+                tier TEXT NOT NULL,
+                total_alerts INTEGER NOT NULL,
+                distinct_devices_json TEXT NOT NULL,
+                recent_kinds_json TEXT NOT NULL,
+                first_seen TEXT NOT NULL,
+                last_seen TEXT NOT NULL,
+                allowlisted INTEGER NOT NULL DEFAULT 0,
+                notes TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS ip_reputation_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ip TEXT NOT NULL,
+                device_id TEXT NOT NULL,
+                alert_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                severity TEXT NOT NULL,
+                score_delta INTEGER NOT NULL,
+                timestamp TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_ip_reputation_events_ip ON ip_reputation_events(ip, id DESC);
             ",
         )?;
         if let Err(error) = conn.execute(
@@ -408,6 +435,143 @@ impl Storage {
         }
         Ok(out)
     }
+
+    pub fn upsert_ip_reputation(&self, entry: &IpReputationEntry) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let devices_json = serde_json::to_string(&entry.distinct_devices)?;
+        let kinds_json = serde_json::to_string(&entry.recent_kinds)?;
+        conn.execute(
+            "
+            INSERT INTO ip_reputation (ip, score, tier, total_alerts, distinct_devices_json, recent_kinds_json, first_seen, last_seen, allowlisted, notes)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            ON CONFLICT(ip) DO UPDATE SET
+                score = excluded.score,
+                tier = excluded.tier,
+                total_alerts = excluded.total_alerts,
+                distinct_devices_json = excluded.distinct_devices_json,
+                recent_kinds_json = excluded.recent_kinds_json,
+                first_seen = excluded.first_seen,
+                last_seen = excluded.last_seen,
+                allowlisted = excluded.allowlisted,
+                notes = excluded.notes
+            ",
+            params![
+                entry.ip,
+                i64::from(entry.score),
+                entry.tier.as_str(),
+                entry.total_alerts as i64,
+                devices_json,
+                kinds_json,
+                entry.first_seen.to_rfc3339(),
+                entry.last_seen.to_rfc3339(),
+                if entry.allowlisted { 1 } else { 0 },
+                entry.notes,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_ip_reputations(&self) -> Result<Vec<IpReputationEntry>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT ip, score, tier, total_alerts, distinct_devices_json, recent_kinds_json, first_seen, last_seen, allowlisted, notes
+             FROM ip_reputation ORDER BY ip",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let score: i64 = row.get(1)?;
+            let tier_str: String = row.get(2)?;
+            let total: i64 = row.get(3)?;
+            let devices_json: String = row.get(4)?;
+            let kinds_json: String = row.get(5)?;
+            let first_seen_str: String = row.get(6)?;
+            let last_seen_str: String = row.get(7)?;
+            let allowlisted: i64 = row.get(8)?;
+            Ok(IpReputationEntry {
+                ip: row.get(0)?,
+                score: u32::try_from(score).unwrap_or(u32::MAX),
+                tier: IpReputationTier::parse(&tier_str).unwrap_or_default(),
+                total_alerts: u64::try_from(total).unwrap_or(0),
+                distinct_devices: serde_json::from_str(&devices_json).unwrap_or_default(),
+                recent_kinds: serde_json::from_str(&kinds_json).unwrap_or_default(),
+                first_seen: parse_ts(&first_seen_str),
+                last_seen: parse_ts(&last_seen_str),
+                allowlisted: allowlisted != 0,
+                notes: row.get(9)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn append_ip_reputation_event(&self, event: &IpReputationEvent) -> Result<i64> {
+        self.append_ip_reputation_event_capped(event, MAX_IP_REPUTATION_EVENTS)
+    }
+
+    fn append_ip_reputation_event_capped(
+        &self,
+        event: &IpReputationEvent,
+        max_events: i64,
+    ) -> Result<i64> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO ip_reputation_events (ip, device_id, alert_id, kind, severity, score_delta, timestamp)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                event.ip,
+                event.device_id,
+                event.alert_id,
+                serde_json::to_string(&event.kind)?,
+                serde_json::to_string(&event.severity)?,
+                i64::from(event.score_delta),
+                event.timestamp.to_rfc3339(),
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        // Remove tudo que está além dos `max_events` mais recentes (indexado pela chave).
+        tx.execute(
+            "DELETE FROM ip_reputation_events WHERE id <= (SELECT id FROM ip_reputation_events ORDER BY id DESC LIMIT 1 OFFSET ?1)",
+            params![max_events],
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn list_ip_reputation_events(
+        &self,
+        ip: &str,
+        limit: usize,
+    ) -> Result<Vec<IpReputationEvent>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT id, ip, device_id, alert_id, kind, severity, score_delta, timestamp
+             FROM ip_reputation_events WHERE ip = ?1 ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![ip, limit as i64], |row| {
+            let kind_str: String = row.get(4)?;
+            let sev_str: String = row.get(5)?;
+            let delta: i64 = row.get(6)?;
+            let ts_str: String = row.get(7)?;
+            Ok(IpReputationEvent {
+                id: row.get(0)?,
+                ip: row.get(1)?,
+                device_id: row.get(2)?,
+                alert_id: row.get(3)?,
+                kind: serde_json::from_str(&kind_str).unwrap_or(AlertKind::SuspiciousOutbound),
+                severity: serde_json::from_str(&sev_str).unwrap_or(AlertSeverity::Low),
+                score_delta: u32::try_from(delta).unwrap_or(0),
+                timestamp: parse_ts(&ts_str),
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
 }
 
 fn map_history_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConnectionHistoryEntry> {
@@ -475,6 +639,117 @@ mod tests {
         device.gateway_mac = Some("00:11:22:33:44:55".into());
         storage.upsert_device(&device).unwrap();
         assert_eq!(storage.load_devices().unwrap(), vec![device]);
+    }
+
+    #[test]
+    fn ip_reputation_roundtrip_and_events() {
+        let storage = Storage::open_in_memory().unwrap();
+        let now = Utc::now();
+        let entry = IpReputationEntry {
+            ip: "198.51.100.9".into(),
+            score: 95,
+            tier: IpReputationTier::Hostile,
+            total_alerts: 4,
+            distinct_devices: vec!["dev-1".into(), "dev-2".into()],
+            recent_kinds: vec![AlertKind::PortScan, AlertKind::SynFlood],
+            first_seen: now,
+            last_seen: now,
+            allowlisted: true,
+            notes: Some("scanner interno de teste".into()),
+        };
+        storage.upsert_ip_reputation(&entry).unwrap();
+        let mut other = entry.clone();
+        other.ip = "192.0.2.10".into();
+        other.notes = None;
+        other.allowlisted = false;
+        other.score = 5;
+        other.tier = IpReputationTier::Observed;
+        storage.upsert_ip_reputation(&other).unwrap();
+
+        let loaded = storage.load_ip_reputations().unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert!(loaded.contains(&entry));
+        assert!(loaded.contains(&other));
+
+        // Upsert atualiza a linha existente.
+        let mut updated = entry.clone();
+        updated.allowlisted = false;
+        updated.notes = None;
+        updated.tier = IpReputationTier::Banned;
+        storage.upsert_ip_reputation(&updated).unwrap();
+        let loaded = storage.load_ip_reputations().unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert!(loaded.contains(&updated));
+
+        let event = IpReputationEvent {
+            id: 0,
+            ip: "198.51.100.9".into(),
+            device_id: "dev-2".into(),
+            alert_id: "alert-rep-1".into(),
+            kind: AlertKind::SynFlood,
+            severity: AlertSeverity::Critical,
+            score_delta: 70,
+            timestamp: now,
+        };
+        let first_id = storage.append_ip_reputation_event(&event).unwrap();
+        let second_id = storage.append_ip_reputation_event(&event).unwrap();
+        assert!(second_id > first_id);
+        let mut other_event = event.clone();
+        other_event.ip = "192.0.2.10".into();
+        storage.append_ip_reputation_event(&other_event).unwrap();
+
+        let events = storage
+            .list_ip_reputation_events("198.51.100.9", 10)
+            .unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].id, second_id);
+        assert_eq!(
+            events[0],
+            IpReputationEvent {
+                id: second_id,
+                ..event.clone()
+            }
+        );
+        assert_eq!(events[1].id, first_id);
+        assert_eq!(
+            storage
+                .list_ip_reputation_events("198.51.100.9", 1)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(storage
+            .list_ip_reputation_events("203.0.113.200", 10)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn ip_reputation_events_are_capped() {
+        let storage = Storage::open_in_memory().unwrap();
+        let event = IpReputationEvent {
+            id: 0,
+            ip: "198.51.100.11".into(),
+            device_id: "dev-1".into(),
+            alert_id: "alert-cap".into(),
+            kind: AlertKind::PortScan,
+            severity: AlertSeverity::Low,
+            score_delta: 5,
+            timestamp: Utc::now(),
+        };
+        const CAP: i64 = 5;
+        let mut last = 0;
+        for _ in 0..(CAP + 3) {
+            last = storage
+                .append_ip_reputation_event_capped(&event, CAP)
+                .unwrap();
+        }
+        let kept = storage
+            .list_ip_reputation_events("198.51.100.11", 20_000)
+            .unwrap();
+        assert_eq!(kept.len(), CAP as usize);
+        assert_eq!(kept[0].id, last);
+        assert_eq!(kept[kept.len() - 1].id, last - CAP + 1);
     }
 
     #[test]

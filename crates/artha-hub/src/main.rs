@@ -2,6 +2,7 @@ mod cloudflare;
 mod enrichment;
 mod lan_map;
 mod notifier;
+mod reputation;
 mod server;
 mod state;
 mod storage;
