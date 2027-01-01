@@ -291,26 +291,73 @@ fn build_runtime_context(
     (exposure, subnets, allowlist)
 }
 
-async fn shutdown_signal() {
+const RECOVERY_RESYNC_COOLDOWN: Duration = Duration::from_secs(30);
+
+struct ShutdownWatcher {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut terminate = match signal(SignalKind::terminate()) {
-            Ok(sig) => sig,
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
-                return;
+    terminate: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    interrupt: Option<tokio::signal::unix::Signal>,
+}
+
+impl ShutdownWatcher {
+    fn new() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            Self {
+                terminate: signal(SignalKind::terminate()).ok(),
+                interrupt: signal(SignalKind::interrupt()).ok(),
             }
-        };
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = terminate.recv() => {}
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
+
+    async fn recv(&mut self) {
+        #[cfg(unix)]
+        {
+            match (self.terminate.as_mut(), self.interrupt.as_mut()) {
+                (Some(term), Some(intr)) => {
+                    tokio::select! {
+                        _ = term.recv() => {}
+                        _ = intr.recv() => {}
+                    }
+                }
+                (Some(term), None) => {
+                    tokio::select! {
+                        _ = term.recv() => {}
+                        _ = tokio::signal::ctrl_c() => {}
+                    }
+                }
+                (None, Some(intr)) => {
+                    let _ = intr.recv().await;
+                }
+                (None, None) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
     }
+}
+
+fn connected_peer_ip(
+    stream: &tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) -> Option<IpAddr> {
+    let addr = match stream.get_ref() {
+        tokio_tungstenite::MaybeTlsStream::Plain(tcp) => tcp.peer_addr().ok(),
+        tokio_tungstenite::MaybeTlsStream::Rustls(tls) => tls.get_ref().0.peer_addr().ok(),
+        _ => None,
+    }?;
+    Some(addr.ip().to_canonical())
 }
 
 pub async fn run_agent(cfg: AgentConfig) -> Result<()> {
@@ -319,6 +366,9 @@ pub async fn run_agent(cfg: AgentConfig) -> Result<()> {
             format!("entrada inválida na allowlist configurada pelo usuário: {raw}")
         })?;
     }
+
+    // Instala handlers persistentes de SIGTERM/SIGINT antes do bootstrap da tabela nftables.
+    let mut shutdown = ShutdownWatcher::new();
 
     let mut enforcer: Box<dyn BanEnforcer> = if cfg.enforcement == EnforcementMode::Passive {
         Box::new(NoopEnforcer)
@@ -402,7 +452,7 @@ pub async fn run_agent(cfg: AgentConfig) -> Result<()> {
                 }
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
-                    _ = shutdown_signal() => {
+                    _ = shutdown.recv() => {
                         info!("Encerrando Artha Agent...");
                         if let Err(error) = enforcer.teardown() {
                             warn!("Falha ao remover tabela nftables artha: {error:#}");
@@ -412,7 +462,7 @@ pub async fn run_agent(cfg: AgentConfig) -> Result<()> {
                 }
                 backoff_secs = (backoff_secs * 2).min(15);
             }
-            _ = shutdown_signal() => {
+            _ = shutdown.recv() => {
                 info!("Encerrando Artha Agent...");
                 if let Err(error) = enforcer.teardown() {
                     warn!("Falha ao remover tabela nftables artha: {error:#}");
@@ -439,6 +489,7 @@ async fn connect_and_stream(
 
     let (ws_stream, _) = connect_async(request).await?;
     info!("Conectado ao Artha Hub em {}", cfg.hub_url);
+    let peer_ip = connected_peer_ip(&ws_stream);
 
     let (mut write, mut read) = ws_stream.split();
 
@@ -457,6 +508,9 @@ async fn connect_and_stream(
     });
     let exposure = resolve_exposure(cfg.exposure, &non_docker_ips);
     let gateway_ip_str = gateway.as_ref().map(|(_, ip)| ip.clone());
+    let mut pending_context: Option<(NodeExposure, Vec<String>, AntiLockoutAllowlist)> = None;
+    let mut context_build_failed = false;
+    let mut next_recovery_request_at: Option<tokio::time::Instant> = None;
     if enforcer.mode() != EnforcementMode::Passive {
         let local_ips_parsed: Vec<IpAddr> = local_ips
             .iter()
@@ -467,7 +521,12 @@ async fn connect_and_stream(
             .as_deref()
             .and_then(|ip| ip.parse::<IpAddr>().ok())
             .map(|ip| ip.to_canonical());
-        let hub_ips = extract_hub_host_and_ips(&cfg.hub_url);
+        let mut hub_ips = extract_hub_host_and_ips(&cfg.hub_url);
+        if let Some(ip) = peer_ip {
+            if !hub_ips.contains(&ip) {
+                hub_ips.push(ip);
+            }
+        }
         let resolv_sources = collect_resolv_sources();
         let source_refs: Vec<&str> = resolv_sources.iter().map(String::as_str).collect();
         match AntiLockoutAllowlist::from_resolv_sources(
@@ -478,17 +537,24 @@ async fn connect_and_stream(
             &cfg.allowlist,
         ) {
             Ok(allowlist) => {
-                match enforcer.refresh_context(exposure, subnets.clone(), allowlist, Utc::now()) {
+                match enforcer.refresh_context(
+                    exposure,
+                    subnets.clone(),
+                    allowlist.clone(),
+                    Utc::now(),
+                ) {
                     Ok(true) => *needs_full_sync = true,
                     Ok(false) => {}
                     Err(error) => {
                         warn!("Falha ao atualizar contexto nftables antes do Register: {error:#}");
+                        pending_context = Some((exposure, subnets.clone(), allowlist));
                         *needs_full_sync = true;
                     }
                 }
             }
             Err(error) => {
                 warn!("Falha ao montar allowlist antes do Register: {error:#}");
+                context_build_failed = true;
                 *needs_full_sync = true;
             }
         }
@@ -598,6 +664,64 @@ async fn connect_and_stream(
                                 if enforcer.mode() == EnforcementMode::Passive {
                                     continue;
                                 }
+                                let maybe_send_recovery =
+                                    |next_at: &mut Option<tokio::time::Instant>| {
+                                        let now_instant = tokio::time::Instant::now();
+                                        let allowed =
+                                            next_at.is_none_or(|deadline| now_instant >= deadline);
+                                        if allowed {
+                                            *next_at = Some(now_instant + RECOVERY_RESYNC_COOLDOWN);
+                                        }
+                                        allowed
+                                    };
+                                if context_build_failed {
+                                    let (ctx_exposure, ctx_subnets, ctx_allow) =
+                                        build_runtime_context(cfg);
+                                    match ctx_allow {
+                                        Ok(allowlist) => {
+                                            pending_context =
+                                                Some((ctx_exposure, ctx_subnets, allowlist));
+                                            context_build_failed = false;
+                                        }
+                                        Err(error) => {
+                                            warn!("Allowlist ainda inválida; ignorando BanSync: {error:#}");
+                                            *needs_full_sync = true;
+                                            continue;
+                                        }
+                                    }
+                                }
+                                if let Some((ctx_exposure, ctx_subnets, ctx_allow)) =
+                                    pending_context.clone()
+                                {
+                                    if let Err(error) = enforcer.refresh_context(
+                                        ctx_exposure,
+                                        ctx_subnets,
+                                        ctx_allow,
+                                        Utc::now(),
+                                    ) {
+                                        warn!(
+                                            "Contexto nftables pendente falhou ({error:#}); adiando BanSync"
+                                        );
+                                        *needs_full_sync = true;
+                                        if maybe_send_recovery(&mut next_recovery_request_at) {
+                                            let request = serde_json::to_string(
+                                                &AgentMessage::BanSyncRequest {
+                                                    device_id: cfg.device_id.clone(),
+                                                    since_version: 0,
+                                                },
+                                            )?;
+                                            if let Err(send_error) =
+                                                write.send(Message::Text(request.into())).await
+                                            {
+                                                warn!(
+                                                    "Falha ao enviar BanSyncRequest de recuperação: {send_error}"
+                                                );
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    pending_context = None;
+                                }
                                 if *needs_full_sync && !delta.full_sync {
                                     warn!(
                                         "BanSync incremental (versão {}) ignorado enquanto full_sync pendente",
@@ -610,6 +734,7 @@ async fn connect_and_stream(
                                         if delta.full_sync {
                                             *needs_full_sync = false;
                                             *last_ban_version = delta.version;
+                                            next_recovery_request_at = None;
                                         } else {
                                             *last_ban_version =
                                                 (*last_ban_version).max(delta.version);
@@ -620,19 +745,20 @@ async fn connect_and_stream(
                                             "Falha ao aplicar BanSync: {error:#}; solicitando full_sync e mantendo versão"
                                         );
                                         *needs_full_sync = true;
-                                        let request = serde_json::to_string(
-                                            &AgentMessage::BanSyncRequest {
-                                                device_id: cfg.device_id.clone(),
-                                                since_version: 0,
-                                            },
-                                        )?;
-                                        if let Err(send_error) = write
-                                            .send(Message::Text(request.into()))
-                                            .await
-                                        {
-                                            warn!(
-                                                "Falha ao enviar BanSyncRequest de recuperação: {send_error}"
-                                            );
+                                        if maybe_send_recovery(&mut next_recovery_request_at) {
+                                            let request = serde_json::to_string(
+                                                &AgentMessage::BanSyncRequest {
+                                                    device_id: cfg.device_id.clone(),
+                                                    since_version: 0,
+                                                },
+                                            )?;
+                                            if let Err(send_error) =
+                                                write.send(Message::Text(request.into())).await
+                                            {
+                                                warn!(
+                                                    "Falha ao enviar BanSyncRequest de recuperação: {send_error}"
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -1179,5 +1305,208 @@ mod tests {
             .filter(|script| script.contains("203.0.113.61"))
             .count();
         assert_eq!(applied_61, 1, "incremental v101 deveria ter sido ignorado");
+    }
+
+    #[tokio::test]
+    async fn ws_failed_refresh_context_blocks_full_sync_until_context_refreshes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct GateRunner {
+            scripts: Arc<Mutex<Vec<String>>>,
+            fail_refresh: Arc<AtomicBool>,
+        }
+
+        impl crate::firewall::NftRunner for GateRunner {
+            fn run_script(&self, script: &str) -> Result<()> {
+                self.scripts.lock().unwrap().push(script.to_string());
+                if self.fail_refresh.load(Ordering::SeqCst) {
+                    anyhow::bail!("refresh ainda falhando");
+                }
+                Ok(())
+            }
+        }
+
+        let runner = GateRunner::default();
+        let (_, _, subnets) = collect_network_addresses();
+        let allow = AntiLockoutAllowlist::with_resolv(&[], None, &[], &[], &[]).unwrap();
+        let mut enforcer = NftablesEnforcer::new(
+            EnforcementMode::Auto,
+            NodeExposure::Public,
+            subnets,
+            allow,
+            runner.clone(),
+        )
+        .unwrap();
+        runner.fail_refresh.store(true, Ordering::SeqCst);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let release = runner.fail_refresh.clone();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            assert!(matches!(
+                read_agent_msg(&mut ws).await,
+                AgentMessage::Register(_)
+            ));
+            send_hub_msg(
+                &mut ws,
+                &artha_common::HubMessage::BanSync(artha_common::BanSyncDelta {
+                    version: 10,
+                    bans: vec![test_ban("203.0.113.62", artha_common::BanSource::Auto, 10)],
+                    revoked_ips: vec![],
+                    full_sync: true,
+                }),
+            )
+            .await;
+            sync_with_ping(&mut ws).await;
+
+            release.store(false, Ordering::SeqCst);
+            send_hub_msg(
+                &mut ws,
+                &artha_common::HubMessage::BanSync(artha_common::BanSyncDelta {
+                    version: 11,
+                    bans: vec![test_ban("203.0.113.63", artha_common::BanSource::Auto, 11)],
+                    revoked_ips: vec![],
+                    full_sync: true,
+                }),
+            )
+            .await;
+            sync_with_ping(&mut ws).await;
+            close_and_drain(&mut ws).await;
+        });
+
+        let cfg = test_agent_cfg(format!("ws://{addr}/ws/agent"), EnforcementMode::Auto);
+        let mut last_ban_version = 0;
+        let mut needs_full_sync = false;
+        connect_and_stream(
+            &cfg,
+            None,
+            None,
+            &mut enforcer,
+            &mut last_ban_version,
+            &mut needs_full_sync,
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(last_ban_version, 11);
+        assert!(!needs_full_sync);
+        let scripts = runner.scripts.lock().unwrap();
+        assert!(scripts.iter().all(|s| !s.contains("203.0.113.62")));
+        assert!(scripts.iter().any(|s| s.contains("203.0.113.63")));
+    }
+
+    #[tokio::test]
+    async fn ws_persistent_nft_failure_rate_limits_recovery_requests() {
+        struct AlwaysFailApplyRunner;
+        impl crate::firewall::NftRunner for AlwaysFailApplyRunner {
+            fn run_script(&self, script: &str) -> Result<()> {
+                if script.contains("203.0.113.65") {
+                    anyhow::bail!("falha persistente no nft");
+                }
+                Ok(())
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            assert!(matches!(
+                read_agent_msg(&mut ws).await,
+                AgentMessage::Register(_)
+            ));
+            send_hub_msg(
+                &mut ws,
+                &artha_common::HubMessage::BanSync(artha_common::BanSyncDelta {
+                    version: 100,
+                    bans: vec![test_ban("203.0.113.65", artha_common::BanSource::Auto, 100)],
+                    revoked_ips: vec![],
+                    full_sync: true,
+                }),
+            )
+            .await;
+            let first_req = loop {
+                match read_agent_msg(&mut ws).await {
+                    req @ AgentMessage::BanSyncRequest { .. } => break req,
+                    _ => continue,
+                }
+            };
+            assert!(matches!(
+                first_req,
+                AgentMessage::BanSyncRequest {
+                    since_version: 0,
+                    ..
+                }
+            ));
+
+            send_hub_msg(
+                &mut ws,
+                &artha_common::HubMessage::BanSync(artha_common::BanSyncDelta {
+                    version: 100,
+                    bans: vec![test_ban("203.0.113.65", artha_common::BanSource::Auto, 100)],
+                    revoked_ips: vec![],
+                    full_sync: true,
+                }),
+            )
+            .await;
+            ws.send(Message::Ping(b"check".to_vec().into()))
+                .await
+                .unwrap();
+            let mut extra_requests = 0usize;
+            loop {
+                let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                match msg {
+                    Message::Pong(data) if data.as_ref() == b"check" => break,
+                    Message::Text(text) => {
+                        if let Ok(AgentMessage::BanSyncRequest { .. }) =
+                            serde_json::from_str::<AgentMessage>(text.as_str())
+                        {
+                            extra_requests += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(extra_requests, 0, "cooldown deveria impedir retry imediato");
+            close_and_drain(&mut ws).await;
+        });
+
+        let (_, _, subnets) = collect_network_addresses();
+        let allow = AntiLockoutAllowlist::with_resolv(&[], None, &[], &[], &[]).unwrap();
+        let mut enforcer = NftablesEnforcer::new(
+            EnforcementMode::Auto,
+            NodeExposure::Public,
+            subnets,
+            allow,
+            AlwaysFailApplyRunner,
+        )
+        .unwrap();
+        let cfg = test_agent_cfg(format!("ws://{addr}/ws/agent"), EnforcementMode::Auto);
+        let mut last_ban_version = 0;
+        let mut needs_full_sync = false;
+        connect_and_stream(
+            &cfg,
+            None,
+            None,
+            &mut enforcer,
+            &mut last_ban_version,
+            &mut needs_full_sync,
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(last_ban_version, 0);
+        assert!(needs_full_sync);
     }
 }

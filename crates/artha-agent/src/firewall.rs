@@ -82,10 +82,10 @@ fn raise_cap_net_admin_ambient() {
         unsafe {
             libc::prctl(
                 libc::PR_CAP_AMBIENT,
-                libc::PR_CAP_AMBIENT_RAISE,
+                libc::PR_CAP_AMBIENT_RAISE as libc::c_ulong,
                 CAP_NET_ADMIN_BIT as libc::c_ulong,
-                0,
-                0,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
             );
         }
     }
@@ -380,12 +380,44 @@ pub trait NftRunner: Send {
     fn run_script(&self, script: &str) -> Result<()>;
 }
 
+pub const TRUSTED_NFT_PATHS: &[&str] = &["/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft", "/bin/nft"];
+
+#[cfg(unix)]
+fn is_trusted_executable_meta(is_file: bool, uid: u32, mode: u32) -> bool {
+    is_file && uid == 0 && (mode & 0o022) == 0 && (mode & 0o111) != 0
+}
+
+fn resolve_trusted_nft_path(candidates: &[&str]) -> Result<std::path::PathBuf> {
+    for candidate in candidates {
+        let path = std::path::Path::new(candidate);
+        let Ok(meta) = std::fs::metadata(path) else {
+            continue;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if is_trusted_executable_meta(meta.is_file(), meta.uid(), meta.mode()) {
+                return Ok(path.to_path_buf());
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if meta.is_file() {
+                return Ok(path.to_path_buf());
+            }
+        }
+    }
+    bail!("nenhum binário nft confiável (root, não gravável por grupo/outros) encontrado em {candidates:?}")
+}
+
 pub struct SystemNftRunner;
 
 impl NftRunner for SystemNftRunner {
     fn run_script(&self, script: &str) -> Result<()> {
-        let mut cmd = Command::new("nft");
-        cmd.arg("-f")
+        let nft_path = resolve_trusted_nft_path(TRUSTED_NFT_PATHS)?;
+        let mut cmd = Command::new(&nft_path);
+        cmd.env_clear()
+            .arg("-f")
             .arg("-")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -400,7 +432,9 @@ impl NftRunner for SystemNftRunner {
                 });
             }
         }
-        let mut child = cmd.spawn().context("falha ao executar nft")?;
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("falha ao executar {}", nft_path.display()))?;
         let write_result = if let Some(mut stdin) = child.stdin.take() {
             stdin
                 .write_all(script.as_bytes())
@@ -1146,20 +1180,73 @@ mod tests {
         assert_eq!(result & cap_net_raw, 0);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn trusted_executable_meta_requires_root_owned_non_writable_executable() {
+        assert!(is_trusted_executable_meta(true, 0, 0o100_755));
+        assert!(!is_trusted_executable_meta(true, 1000, 0o100_755));
+        assert!(!is_trusted_executable_meta(true, 0, 0o100_775));
+        assert!(!is_trusted_executable_meta(true, 0, 0o100_757));
+        assert!(!is_trusted_executable_meta(true, 0, 0o100_644));
+        assert!(!is_trusted_executable_meta(false, 0, 0o040_755));
+    }
+
+    #[test]
+    fn resolve_trusted_nft_path_rejects_untrusted_or_missing() {
+        assert!(resolve_trusted_nft_path(&["/nonexistent/artha/nft"]).is_err());
+        #[cfg(unix)]
+        {
+            let tmp = std::env::temp_dir().join(format!("artha-untrusted-{}", std::process::id()));
+            std::fs::write(&tmp, "#!/bin/sh\n").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let result = resolve_trusted_nft_path(&[tmp.to_str().unwrap()]);
+            let _ = std::fs::remove_file(&tmp);
+            assert!(result.is_err());
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
-    fn raise_cap_net_admin_ambient_in_pre_exec_does_not_block() {
+    fn raise_cap_net_admin_ambient_child_cap_status() {
         use std::os::unix::process::CommandExt;
-        let status = unsafe {
-            Command::new("true")
+        let cat = ["/usr/bin/cat", "/bin/cat"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists())
+            .expect("cat binary");
+        let output = unsafe {
+            Command::new(cat)
+                .arg("/proc/self/status")
+                .env_clear()
                 .pre_exec(|| {
                     raise_cap_net_admin_ambient();
                     Ok(())
                 })
-                .status()
+                .output()
                 .unwrap()
         };
-        assert!(status.success());
+        assert!(output.status.success());
+        let status = String::from_utf8(output.stdout).unwrap();
+        let parse_cap = |key: &str| -> u64 {
+            let line = status
+                .lines()
+                .find(|l| l.starts_with(key))
+                .unwrap_or_else(|| panic!("missing {key}"));
+            let hex = line.split_whitespace().nth(1).unwrap();
+            u64::from_str_radix(hex, 16).unwrap()
+        };
+        let cap_prm = parse_cap("CapPrm:");
+        let cap_eff = parse_cap("CapEff:");
+        let cap_amb = parse_cap("CapAmb:");
+        let admin = 1u64 << CAP_NET_ADMIN_BIT;
+        let raw = 1u64 << 13;
+        assert_eq!(cap_amb & raw, 0, "must never raise CAP_NET_RAW ambient");
+        if (cap_prm & admin) != 0 {
+            assert_eq!(cap_amb & admin, admin);
+            assert_eq!(cap_eff & admin, admin);
+        } else {
+            assert_eq!(cap_amb & admin, 0);
+        }
     }
 
     #[test]
