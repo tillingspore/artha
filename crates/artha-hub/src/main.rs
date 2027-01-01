@@ -1,3 +1,4 @@
+mod bans;
 mod cloudflare;
 mod enrichment;
 mod lan_map;

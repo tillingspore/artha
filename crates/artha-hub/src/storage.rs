@@ -2,8 +2,9 @@ use crate::reputation::{normalize_source_ip, tier_for};
 use anyhow::Result;
 use artha_common::config::{EnforcementMode, NodeExposure};
 use artha_common::{
-    ActiveConnection, AlertKind, AlertSeverity, ConnectionHistoryEntry, DeviceCapabilities,
-    DeviceInfo, IpReputationEntry, IpReputationEvent, IpReputationTier, SecurityAlert,
+    ActiveConnection, AlertKind, AlertSeverity, BanScope, BanSource, ConnectionHistoryEntry,
+    DeviceCapabilities, DeviceInfo, IpReputationEntry, IpReputationEvent, IpReputationTier,
+    NetworkBan, SecurityAlert,
 };
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
@@ -140,6 +141,22 @@ impl Storage {
             );
 
             CREATE INDEX IF NOT EXISTS idx_ip_reputation_dedup_touched ON ip_reputation_dedup(touched DESC);
+
+            CREATE TABLE IF NOT EXISTS network_bans (
+                ip TEXT PRIMARY KEY,
+                scope TEXT NOT NULL,
+                source TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                offense_count INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                expires_at TEXT,
+                active INTEGER NOT NULL,
+                version INTEGER NOT NULL,
+                origin_device_id TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_network_bans_version ON network_bans(version DESC);
             ",
         )?;
         if let Err(error) = conn.execute(
@@ -471,6 +488,7 @@ impl Storage {
 
     /// Persiste uma alteração de allowlist junto com o IP despejado, se houver, em uma
     /// única transação.
+    #[cfg(test)]
     pub fn upsert_ip_reputation_with_eviction(
         &self,
         entry: &IpReputationEntry,
@@ -741,6 +759,166 @@ impl Storage {
             severity: serde_json::from_str(&sev_str).map_err(|e| format!("severity: {e}"))?,
             score_delta: u32::try_from(delta).map_err(|_| "score_delta inválido".to_string())?,
             timestamp: parse_ts_strict(&ts_str)?,
+        })
+    }
+
+    /// Grava ou atualiza um ban de rede. Inteiros são saturados em `i64`.
+    #[cfg(test)]
+    pub fn upsert_network_ban(&self, ban: &NetworkBan) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Self::upsert_network_ban_row(&conn, ban)
+    }
+
+    pub fn upsert_network_ban_with_eviction(
+        &self,
+        ban: &NetworkBan,
+        evicted_ip: Option<&str>,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        if let Some(ip) = evicted_ip {
+            tx.execute("DELETE FROM network_bans WHERE ip = ?1", params![ip])?;
+        }
+        Self::upsert_network_ban_row(&tx, ban)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_network_ban(&self, ip: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute("DELETE FROM network_bans WHERE ip = ?1", [ip])?;
+        Ok(())
+    }
+
+    /// Grava reputação (e despejo opcional) e revogação opcional de ban em uma única
+    /// transação SQLite.
+    pub fn upsert_ip_reputation_and_optional_ban(
+        &self,
+        entry: &IpReputationEntry,
+        evicted_ip: Option<&str>,
+        ban: Option<&NetworkBan>,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        Self::upsert_reputation_row(&tx, entry)?;
+        if let Some(ip) = evicted_ip {
+            Self::delete_evicted_ip(&tx, ip)?;
+        }
+        if let Some(ban) = ban {
+            Self::upsert_network_ban_row(&tx, ban)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn upsert_network_ban_row(conn: &Connection, ban: &NetworkBan) -> Result<()> {
+        conn.execute(
+            "
+            INSERT INTO network_bans (ip, scope, source, reason, offense_count, created_at, updated_at, expires_at, active, version, origin_device_id)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            ON CONFLICT(ip) DO UPDATE SET
+                scope = excluded.scope,
+                source = excluded.source,
+                reason = excluded.reason,
+                offense_count = excluded.offense_count,
+                created_at = excluded.created_at,
+                updated_at = excluded.updated_at,
+                expires_at = excluded.expires_at,
+                active = excluded.active,
+                version = excluded.version,
+                origin_device_id = excluded.origin_device_id
+            ",
+            params![
+                ban.ip,
+                ban.scope.as_str(),
+                ban.source.as_str(),
+                ban.reason,
+                i64::from(ban.offense_count),
+                ban.created_at.to_rfc3339(),
+                ban.updated_at.to_rfc3339(),
+                ban.expires_at.map(|ts| ts.to_rfc3339()),
+                if ban.active { 1 } else { 0 },
+                saturating_i64(ban.version),
+                ban.origin_device_id,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Carrega bans válidos. Linhas corrompidas são ignoradas com aviso.
+    #[cfg(test)]
+    pub fn load_network_bans(&self) -> Result<Vec<NetworkBan>> {
+        self.load_network_bans_with_max_version()
+            .map(|(bans, _)| bans)
+    }
+
+    pub fn load_network_bans_with_max_version(&self) -> Result<(Vec<NetworkBan>, u64)> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let persisted_max: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(CASE WHEN typeof(version) = 'integer' AND version > 0 THEN version ELSE 0 END), 0) FROM network_bans",
+            [],
+            |row| row.get(0),
+        )?;
+        let persisted_max = u64::try_from(persisted_max).unwrap_or(0);
+        let mut stmt = conn.prepare(
+            "SELECT ip, scope, source, reason, offense_count, created_at, updated_at, expires_at, active, version, origin_device_id
+             FROM network_bans ORDER BY version DESC, ip",
+        )?;
+        let rows = stmt.query_map([], |row| Ok(Self::parse_network_ban_row(row)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            match row? {
+                Ok(ban) => out.push(ban),
+                Err(reason) => warn!("linha de ban de rede ignorada: {reason}"),
+            }
+        }
+        Ok((out, persisted_max))
+    }
+
+    fn parse_network_ban_row(row: &rusqlite::Row<'_>) -> std::result::Result<NetworkBan, String> {
+        let text = |idx: usize| -> std::result::Result<String, String> {
+            row.get(idx).map_err(|e| e.to_string())
+        };
+        let ip = text(0)?;
+        if normalize_source_ip(&ip).as_deref() != Some(ip.as_str()) {
+            return Err(format!("ip inválido ou não canônico: {ip}"));
+        }
+        let scope_str = text(1)?;
+        let scope = BanScope::parse(&scope_str).map_err(|e| format!("scope: {e}"))?;
+        let source_str = text(2)?;
+        let source = BanSource::parse(&source_str)
+            .ok_or_else(|| format!("source inválido: {source_str}"))?;
+        let reason = text(3)?;
+        let offense: i64 = row.get(4).map_err(|e| e.to_string())?;
+        let offense_count =
+            u32::try_from(offense).map_err(|_| format!("offense_count inválido: {offense}"))?;
+        let created_at = parse_ts_strict(&text(5)?)?;
+        let updated_at = parse_ts_strict(&text(6)?)?;
+        let expires_at = match row.get::<_, Option<String>>(7).map_err(|e| e.to_string())? {
+            Some(raw) => Some(parse_ts_strict(&raw)?),
+            None => None,
+        };
+        let active = match row.get::<_, i64>(8).map_err(|e| e.to_string())? {
+            0 => false,
+            1 => true,
+            other => return Err(format!("active inválido: {other}")),
+        };
+        let version_raw: i64 = row.get(9).map_err(|e| e.to_string())?;
+        let version =
+            u64::try_from(version_raw).map_err(|_| format!("version negativa: {version_raw}"))?;
+        let origin_device_id: Option<String> = row.get(10).map_err(|e| e.to_string())?;
+        Ok(NetworkBan {
+            ip,
+            scope,
+            source,
+            reason,
+            offense_count,
+            created_at,
+            updated_at,
+            expires_at,
+            active,
+            version,
+            origin_device_id,
         })
     }
 
@@ -1321,5 +1499,102 @@ mod tests {
         let hist = storage.load_connection_history(Some("dev-1"), 10).unwrap();
         assert_eq!(hist.len(), 1);
         assert_eq!(hist[0].display_name.as_deref(), Some("Elden Ring"));
+    }
+
+    fn sample_ban(ip: &str) -> NetworkBan {
+        let now = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        NetworkBan {
+            ip: ip.into(),
+            scope: BanScope::LanSubnet("192.168.1.0/24".into()),
+            source: BanSource::Auto,
+            reason: "port scan".into(),
+            offense_count: 2,
+            created_at: now,
+            updated_at: now,
+            expires_at: Some(now + chrono::Duration::seconds(1_800)),
+            active: true,
+            version: 7,
+            origin_device_id: Some("dev-1".into()),
+        }
+    }
+
+    #[test]
+    fn network_bans_roundtrip_update_and_skip_corrupt() {
+        let storage = Storage::open_in_memory().unwrap();
+        let ban = sample_ban("198.51.100.70");
+        storage.upsert_network_ban(&ban).unwrap();
+        assert_eq!(storage.load_network_bans().unwrap(), vec![ban.clone()]);
+
+        let mut updated = ban.clone();
+        updated.active = false;
+        updated.version = 8;
+        updated.updated_at = updated.created_at + chrono::Duration::seconds(10);
+        updated.expires_at = Some(updated.updated_at);
+        storage.upsert_network_ban(&updated).unwrap();
+        let loaded = storage.load_network_bans().unwrap();
+        assert_eq!(loaded, vec![updated]);
+
+        // IP não canônico, escopo inválido, source inválido, active inválido,
+        // version negativa e timestamp inválido são ignorados.
+        let ts = "2026-01-01T00:00:00+00:00";
+        storage
+            .execute_sql_for_test(&format!(
+                "INSERT INTO network_bans VALUES ('198.51.100.71', 'bogus', 'auto', 'r', 1, '{ts}', '{ts}', NULL, 1, 9, NULL);
+                 INSERT INTO network_bans VALUES ('198.51.100.72', 'all_nodes', 'bogus', 'r', 1, '{ts}', '{ts}', NULL, 1, 10, NULL);
+                 INSERT INTO network_bans VALUES ('198.51.100.73', 'all_nodes', 'auto', 'r', 1, '{ts}', '{ts}', NULL, 2, 11, NULL);
+                 INSERT INTO network_bans VALUES ('198.51.100.74', 'all_nodes', 'auto', 'r', 1, '{ts}', '{ts}', NULL, 1, -1, NULL);
+                 INSERT INTO network_bans VALUES ('198.51.100.75', 'all_nodes', 'auto', 'r', 1, 'not-a-ts', '{ts}', NULL, 1, 12, NULL);
+                 INSERT INTO network_bans VALUES ('127.0.0.1', 'all_nodes', 'auto', 'r', 1, '{ts}', '{ts}', NULL, 1, 13, NULL);
+                 INSERT INTO network_bans VALUES ('198.51.100.76', 'lan:192.168.1.0/24', 'manual', 'ok', 1, '{ts}', '{ts}', NULL, 1, 14, NULL);
+                 INSERT INTO network_bans VALUES ('198.51.100.77', 'invalid', 'manual', 'bad', 1, '{ts}', '{ts}', NULL, 1, 99, NULL);
+                 INSERT INTO network_bans VALUES ('198.51.100.78', 'all_nodes', 'manual', 'bad-ver', 1, '{ts}', '{ts}', NULL, 1, 'not-int', NULL);"
+            ))
+            .unwrap();
+        let loaded = storage.load_network_bans().unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].version, 14);
+        assert_eq!(loaded[0].ip, "198.51.100.76");
+        assert_eq!(loaded[1].ip, "198.51.100.70");
+        let (_, max_version) = storage.load_network_bans_with_max_version().unwrap();
+        assert_eq!(max_version, 99);
+    }
+
+    #[test]
+    fn network_ban_eviction_deletes_ban_without_touching_reputation() {
+        let storage = Storage::open_in_memory().unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let rep = IpReputationEntry {
+            ip: "198.51.100.80".into(),
+            score: 40,
+            tier: IpReputationTier::Suspicious,
+            total_alerts: 1,
+            distinct_devices: vec!["dev-1".into()],
+            recent_kinds: vec![AlertKind::PortScan],
+            first_seen: now,
+            last_seen: now,
+            allowlisted: false,
+            notes: None,
+        };
+        storage
+            .upsert_ip_reputation_and_optional_ban(&rep, None, None)
+            .unwrap();
+        storage
+            .upsert_network_ban(&sample_ban("198.51.100.80"))
+            .unwrap();
+
+        storage
+            .upsert_network_ban_with_eviction(&sample_ban("198.51.100.81"), Some("198.51.100.80"))
+            .unwrap();
+
+        let bans = storage.load_network_bans().unwrap();
+        assert_eq!(bans.len(), 1);
+        assert_eq!(bans[0].ip, "198.51.100.81");
+        let reps = storage.load_ip_reputations().unwrap();
+        assert_eq!(reps.len(), 1);
+        assert_eq!(reps[0].ip, "198.51.100.80");
     }
 }
