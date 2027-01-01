@@ -20,6 +20,8 @@ fi
 if [[ "$ENFORCE" == true ]]; then
   echo "[artha] AVISO: --enforce concede cap_net_admin e ativa a aplicação opt-in de bans via nftables."
   echo "[artha] Isso pode interferir no tráfego. O modo padrão permanece passive."
+  echo "[artha] O agente eleva apenas CAP_NET_ADMIN como ambient capability para o filho nft (sem cap_setpcap e sem alterar /usr/bin/nft)."
+  echo "[artha] Em uso via systemd, prefira AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN na unit do serviço."
   echo "[artha] Aplicando cap_net_raw,cap_net_admin=ep em:"
   echo "        $AGENT_BIN"
   sudo setcap cap_net_raw,cap_net_admin=ep "$AGENT_BIN"

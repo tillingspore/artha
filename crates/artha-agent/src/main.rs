@@ -62,6 +62,10 @@ struct Cli {
     allowlist: Option<Vec<String>>,
     #[arg(long = "tag", env = "ARTHA_TAGS", value_delimiter = ',')]
     tags: Option<Vec<String>>,
+
+    /// Remove a tabela nftables inet artha e encerra sem iniciar o agente
+    #[arg(long, action = ArgAction::SetTrue)]
+    flush_firewall: bool,
 }
 
 #[tokio::main]
@@ -73,6 +77,11 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    if cli.flush_firewall {
+        firewall::flush_artha_table(&firewall::SystemNftRunner)?;
+        tracing::info!("Tabela nftables inet artha removida");
+        return Ok(());
+    }
     let file = ArthaConfig::load(cli.config.as_deref())?.agent;
     let exposure = match cli.exposure.as_deref() {
         Some("public") => NodeExposure::Public,

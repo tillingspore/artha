@@ -8,6 +8,88 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::process::{Command, Stdio};
 
 pub const MAX_NFT_TIMEOUT_SECS: i64 = 4_000_000;
+const CLAMP_RENEW_THRESHOLD_SECS: i64 = MAX_NFT_TIMEOUT_SECS / 2;
+const TABLE_RECONCILE_INTERVAL_SECS: i64 = 300;
+
+pub const TEARDOWN_SCRIPT: &str = "add table inet artha\ndelete table inet artha\n";
+
+#[cfg(target_os = "linux")]
+const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+#[cfg(target_os = "linux")]
+const CAP_NET_ADMIN_BIT: u32 = 12;
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct CapUserHeader {
+    version: u32,
+    pid: i32,
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CapUserData {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
+}
+
+/// Returns the new inheritable mask with `CAP_NET_ADMIN` (bit 12) set only when
+/// it is present in the permitted set. It never sets `CAP_NET_RAW` (bit 13).
+#[cfg(target_os = "linux")]
+fn enable_cap_net_admin_inheritable(permitted_low: u32, inheritable_low: u32) -> Option<u32> {
+    if (permitted_low & (1 << CAP_NET_ADMIN_BIT)) != 0 {
+        Some(inheritable_low | (1 << CAP_NET_ADMIN_BIT))
+    } else {
+        None
+    }
+}
+
+/// Async-signal-safe, stack-allocated helper used in `pre_exec` to raise
+/// `CAP_NET_ADMIN` as an ambient capability for the `nft` child process.
+/// Any failure is ignored so `nft` can run and report its own error.
+#[cfg(target_os = "linux")]
+fn raise_cap_net_admin_ambient() {
+    let mut hdr = CapUserHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let mut data = [CapUserData::default(); 2];
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_capget,
+            &mut hdr as *mut CapUserHeader,
+            data.as_mut_ptr(),
+        )
+    };
+    if rc != 0 {
+        return;
+    }
+    let Some(new_inheritable) =
+        enable_cap_net_admin_inheritable(data[0].permitted, data[0].inheritable)
+    else {
+        return;
+    };
+    data[0].inheritable = new_inheritable;
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_capset,
+            &hdr as *const CapUserHeader,
+            data.as_ptr(),
+        )
+    };
+    if rc == 0 {
+        unsafe {
+            libc::prctl(
+                libc::PR_CAP_AMBIENT,
+                libc::PR_CAP_AMBIENT_RAISE,
+                CAP_NET_ADMIN_BIT as libc::c_ulong,
+                0,
+                0,
+            );
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct IpPrefix {
@@ -152,6 +234,7 @@ pub struct AntiLockoutAllowlist {
 }
 
 impl AntiLockoutAllowlist {
+    #[allow(dead_code)]
     pub fn from_resolv(
         local_ips: &[IpAddr],
         gateway_ip: Option<IpAddr>,
@@ -159,7 +242,30 @@ impl AntiLockoutAllowlist {
         hub_ips: &[IpAddr],
         user_allowlist: &[String],
     ) -> Result<Self> {
-        let dns = parse_resolv_conf_nameservers(resolv_contents);
+        Self::from_resolv_sources(
+            local_ips,
+            gateway_ip,
+            &[resolv_contents],
+            hub_ips,
+            user_allowlist,
+        )
+    }
+
+    pub fn from_resolv_sources(
+        local_ips: &[IpAddr],
+        gateway_ip: Option<IpAddr>,
+        resolv_sources: &[&str],
+        hub_ips: &[IpAddr],
+        user_allowlist: &[String],
+    ) -> Result<Self> {
+        let mut dns = Vec::new();
+        for contents in resolv_sources {
+            for ip in parse_resolv_conf_nameservers(contents) {
+                if !dns.contains(&ip) {
+                    dns.push(ip);
+                }
+            }
+        }
         Self::with_resolv(local_ips, gateway_ip, &dns, hub_ips, user_allowlist)
     }
 
@@ -278,14 +384,23 @@ pub struct SystemNftRunner;
 
 impl NftRunner for SystemNftRunner {
     fn run_script(&self, script: &str) -> Result<()> {
-        let mut child = Command::new("nft")
-            .arg("-f")
+        let mut cmd = Command::new("nft");
+        cmd.arg("-f")
             .arg("-")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("falha ao executar nft")?;
+            .stderr(Stdio::piped());
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            unsafe {
+                cmd.pre_exec(|| {
+                    raise_cap_net_admin_ambient();
+                    Ok(())
+                });
+            }
+        }
+        let mut child = cmd.spawn().context("falha ao executar nft")?;
         let write_result = if let Some(mut stdin) = child.stdin.take() {
             stdin
                 .write_all(script.as_bytes())
@@ -329,6 +444,10 @@ pub struct EnforcementReport {
     pub ran_nft: bool,
 }
 
+pub fn flush_artha_table<R: NftRunner>(runner: &R) -> Result<()> {
+    runner.run_script(TEARDOWN_SCRIPT)
+}
+
 pub trait BanEnforcer: Send {
     fn mode(&self) -> EnforcementMode;
     fn apply_delta(
@@ -336,6 +455,13 @@ pub trait BanEnforcer: Send {
         delta: &BanSyncDelta,
         now: DateTime<Utc>,
     ) -> Result<EnforcementReport>;
+    fn refresh_context(
+        &mut self,
+        exposure: NodeExposure,
+        subnets: Vec<String>,
+        allowlist: AntiLockoutAllowlist,
+        now: DateTime<Utc>,
+    ) -> Result<bool>;
     fn teardown(&mut self) -> Result<()>;
 }
 
@@ -353,9 +479,25 @@ impl BanEnforcer for NoopEnforcer {
     ) -> Result<EnforcementReport> {
         Ok(EnforcementReport::default())
     }
+    fn refresh_context(
+        &mut self,
+        _exposure: NodeExposure,
+        _subnets: Vec<String>,
+        _allowlist: AntiLockoutAllowlist,
+        _now: DateTime<Utc>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
     fn teardown(&mut self) -> Result<()> {
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EnforcedEntry {
+    scope: artha_common::BanScope,
+    expires_at: Option<DateTime<Utc>>,
+    kernel_expires_at: Option<DateTime<Utc>>,
 }
 
 pub struct NftablesEnforcer<R: NftRunner> {
@@ -364,8 +506,9 @@ pub struct NftablesEnforcer<R: NftRunner> {
     subnets: Vec<String>,
     allowlist: AntiLockoutAllowlist,
     runner: R,
-    enforced: BTreeMap<IpAddr, Option<DateTime<Utc>>>,
+    enforced: BTreeMap<IpAddr, EnforcedEntry>,
     initialized: bool,
+    last_reconciled_at: DateTime<Utc>,
 }
 
 impl<R: NftRunner> NftablesEnforcer<R> {
@@ -387,42 +530,76 @@ impl<R: NftRunner> NftablesEnforcer<R> {
             runner,
             enforced: BTreeMap::new(),
             initialized: false,
+            last_reconciled_at: Utc::now(),
         };
         enforcer.bootstrap()?;
         Ok(enforcer)
     }
 
     fn bootstrap(&mut self) -> Result<()> {
-        let mut script = String::from(
-            "add table inet artha\n\
+        let now = Utc::now();
+        let mut script = build_table_and_allowlist_script(&self.allowlist);
+        script.push_str(&build_blocked_sets_script(&self.enforced, now));
+        self.runner.run_script(&script)?;
+        self.initialized = true;
+        self.last_reconciled_at = now;
+        Ok(())
+    }
+}
+
+pub fn build_table_and_allowlist_script(allowlist: &AntiLockoutAllowlist) -> String {
+    let mut script = String::from(
+        "add table inet artha\n\
 add set inet artha allowlist_v4 { type ipv4_addr; flags interval; auto-merge; }\n\
 add set inet artha allowlist_v6 { type ipv6_addr; flags interval; auto-merge; }\n\
 add set inet artha blocked_v4 { type ipv4_addr; flags timeout; }\n\
 add set inet artha blocked_v6 { type ipv6_addr; flags timeout; }\n\
-flush set inet artha blocked_v4\n\
-flush set inet artha blocked_v6\n\
 add chain inet artha input { type filter hook input priority -10; policy accept; }\n\
 flush chain inet artha input\n\
 add rule inet artha input iifname \"lo\" accept\n\
 add rule inet artha input ip saddr @allowlist_v4 accept\n\
 add rule inet artha input ip6 saddr @allowlist_v6 accept\n\
+add rule inet artha input ct state established,related accept\n\
 add rule inet artha input ip saddr @blocked_v4 drop\n\
 add rule inet artha input ip6 saddr @blocked_v6 drop\n",
-        );
-        append_flush_and_elements(
-            &mut script,
-            "allowlist_v4",
-            &self.allowlist.minimal_v4_cidrs(),
-        );
-        append_flush_and_elements(
-            &mut script,
-            "allowlist_v6",
-            &self.allowlist.minimal_v6_cidrs(),
-        );
-        self.runner.run_script(&script)?;
-        self.initialized = true;
-        Ok(())
+    );
+    append_flush_and_elements(&mut script, "allowlist_v4", &allowlist.minimal_v4_cidrs());
+    append_flush_and_elements(&mut script, "allowlist_v6", &allowlist.minimal_v6_cidrs());
+    script
+}
+
+fn build_blocked_sets_script(
+    enforced: &BTreeMap<IpAddr, EnforcedEntry>,
+    now: DateTime<Utc>,
+) -> String {
+    let mut script =
+        String::from("flush set inet artha blocked_v4\nflush set inet artha blocked_v6\n");
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for (ip, entry) in enforced {
+        let element = match entry.expires_at {
+            Some(exp) => {
+                let Some(remaining) = remaining_timeout_secs(exp, now) else {
+                    continue;
+                };
+                format!("{ip} timeout {remaining}s")
+            }
+            None => ip.to_string(),
+        };
+        match ip {
+            IpAddr::V4(_) => v4.push(element),
+            IpAddr::V6(_) => v6.push(element),
+        }
     }
+    for (set_name, elements) in [("blocked_v4", v4), ("blocked_v6", v6)] {
+        for chunk in elements.chunks(256) {
+            script.push_str(&format!(
+                "add element inet artha {set_name} {{ {} }}\n",
+                chunk.join(", ")
+            ));
+        }
+    }
+    script
 }
 
 fn append_flush_and_elements(script: &mut String, set_name: &str, cidrs: &[String]) {
@@ -456,8 +633,10 @@ impl<R: NftRunner> BanEnforcer for NftablesEnforcer<R> {
         };
 
         if !delta.full_sync {
-            candidate.retain(|_, expires| {
-                expires.is_none_or(|exp| remaining_timeout_secs(exp, now).is_some())
+            candidate.retain(|_, entry| {
+                entry
+                    .expires_at
+                    .is_none_or(|exp| remaining_timeout_secs(exp, now).is_some())
             });
         }
         for raw in &delta.revoked_ips {
@@ -466,6 +645,7 @@ impl<R: NftRunner> BanEnforcer for NftablesEnforcer<R> {
             }
         }
 
+        let mut force_apply = false;
         for ban in &delta.bans {
             let ip = match parse_single_host_ip(&ban.ip) {
                 Ok(ip) => ip,
@@ -499,45 +679,66 @@ impl<R: NftRunner> BanEnforcer for NftablesEnforcer<R> {
                 report.skipped_allowlisted += 1;
                 continue;
             }
-            candidate.insert(ip, ban.expires_at);
+            let expires = ban.expires_at;
+            if let Some(existing) = candidate.get(&ip) {
+                if existing.expires_at == expires && existing.scope == ban.scope {
+                    continue;
+                }
+            }
+            let kernel_expires_at = expires
+                .and_then(|exp| remaining_timeout_secs(exp, now))
+                .map(|remaining| now + chrono::Duration::seconds(remaining));
+            candidate.insert(
+                ip,
+                EnforcedEntry {
+                    scope: ban.scope.clone(),
+                    expires_at: expires,
+                    kernel_expires_at,
+                },
+            );
         }
 
-        candidate.retain(|_, expires| {
-            expires.is_none_or(|exp| remaining_timeout_secs(exp, now).is_some())
+        candidate.retain(|_, entry| {
+            entry
+                .expires_at
+                .is_none_or(|exp| remaining_timeout_secs(exp, now).is_some())
         });
-        if candidate == self.enforced {
+        for entry in candidate.values_mut() {
+            if let (Some(ban_exp), Some(kernel_exp)) = (entry.expires_at, entry.kernel_expires_at) {
+                let remaining_kernel = (kernel_exp - now).num_seconds();
+                if ban_exp > kernel_exp && remaining_kernel <= CLAMP_RENEW_THRESHOLD_SECS {
+                    let remaining =
+                        remaining_timeout_secs(ban_exp, now).unwrap_or(MAX_NFT_TIMEOUT_SECS);
+                    entry.kernel_expires_at = Some(now + chrono::Duration::seconds(remaining));
+                    force_apply = true;
+                }
+            }
+        }
+        let needs_periodic_reconcile =
+            (now - self.last_reconciled_at).num_seconds() >= TABLE_RECONCILE_INTERVAL_SECS;
+        if !delta.full_sync
+            && !needs_periodic_reconcile
+            && !force_apply
+            && candidate == self.enforced
+        {
             return Ok(report);
         }
 
-        let mut script =
-            String::from("flush set inet artha blocked_v4\nflush set inet artha blocked_v6\n");
-        let mut v4 = Vec::new();
-        let mut v6 = Vec::new();
-        for (ip, exp) in &candidate {
-            let element = match exp {
-                Some(exp) => {
-                    let Some(remaining) = remaining_timeout_secs(*exp, now) else {
-                        continue;
-                    };
-                    format!("{ip} timeout {remaining}s")
-                }
-                None => ip.to_string(),
-            };
-            match ip {
-                IpAddr::V4(_) => v4.push(element),
-                IpAddr::V6(_) => v6.push(element),
-            }
+        let blocked_script = build_blocked_sets_script(&candidate, now);
+        if delta.full_sync || needs_periodic_reconcile {
+            let mut script = build_table_and_allowlist_script(&self.allowlist);
+            script.push_str(&blocked_script);
+            self.runner.run_script(&script)?;
+            self.last_reconciled_at = now;
+        } else if self.runner.run_script(&blocked_script).is_err() {
+            tracing::warn!(
+                "Falha ao atualizar sets bloqueados; reaplicando tabela e allowlist completas"
+            );
+            let mut script = build_table_and_allowlist_script(&self.allowlist);
+            script.push_str(&blocked_script);
+            self.runner.run_script(&script)?;
+            self.last_reconciled_at = now;
         }
-        for (set_name, elements) in [("blocked_v4", v4), ("blocked_v6", v6)] {
-            for chunk in elements.chunks(256) {
-                script.push_str(&format!(
-                    "add element inet artha {set_name} {{ {} }}\n",
-                    chunk.join(", ")
-                ));
-            }
-        }
-
-        self.runner.run_script(&script)?;
         report.ran_nft = true;
         report.applied = candidate.len() as u64;
         report.removed = self
@@ -549,9 +750,50 @@ impl<R: NftRunner> BanEnforcer for NftablesEnforcer<R> {
         Ok(report)
     }
 
+    fn refresh_context(
+        &mut self,
+        exposure: NodeExposure,
+        subnets: Vec<String>,
+        allowlist: AntiLockoutAllowlist,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let mut candidate = BTreeMap::new();
+        for (ip, entry) in &self.enforced {
+            if !entry.scope.applies_to(exposure, &subnets) || allowlist.is_protected(*ip) {
+                continue;
+            }
+            let Some(exp) = entry.expires_at else {
+                candidate.insert(*ip, entry.clone());
+                continue;
+            };
+            let Some(remaining) = remaining_timeout_secs(exp, now) else {
+                continue;
+            };
+            candidate.insert(
+                *ip,
+                EnforcedEntry {
+                    scope: entry.scope.clone(),
+                    expires_at: Some(exp),
+                    kernel_expires_at: Some(now + chrono::Duration::seconds(remaining)),
+                },
+            );
+        }
+        let mut script = build_table_and_allowlist_script(&allowlist);
+        script.push_str(&build_blocked_sets_script(&candidate, now));
+        self.runner.run_script(&script)?;
+        let scope_changed = self.exposure != exposure || self.subnets != subnets;
+        self.exposure = exposure;
+        self.subnets = subnets;
+        self.allowlist = allowlist;
+        self.enforced = candidate;
+        self.initialized = true;
+        self.last_reconciled_at = now;
+        Ok(scope_changed)
+    }
+
     fn teardown(&mut self) -> Result<()> {
         if self.initialized {
-            self.runner.run_script("delete table inet artha\n")?;
+            self.runner.run_script(TEARDOWN_SCRIPT)?;
             self.initialized = false;
         }
         self.enforced.clear();
@@ -694,6 +936,10 @@ mod tests {
         assert!(script.contains("iifname \"lo\" accept"));
         assert!(script.find("@allowlist_v4").unwrap() < script.find("@blocked_v4").unwrap());
         assert!(script.find("@allowlist_v6").unwrap() < script.find("@blocked_v6").unwrap());
+        let allow_v6 = script.find("@allowlist_v6").unwrap();
+        let established = script.find("ct state established,related accept").unwrap();
+        let blocked_v4 = script.find("@blocked_v4").unwrap();
+        assert!(allow_v6 < established && established < blocked_v4);
     }
 
     #[test]
@@ -832,7 +1078,9 @@ mod tests {
         assert!(!line.contains("timeout"));
 
         let calls_before = runner.scripts.lock().unwrap().len();
-        let noop = enforcer.apply_delta(&failed, now).unwrap();
+        let mut incremental_same = failed.clone();
+        incremental_same.full_sync = false;
+        let noop = enforcer.apply_delta(&incremental_same, now).unwrap();
         assert!(!noop.ran_nft);
         assert_eq!(runner.scripts.lock().unwrap().len(), calls_before);
 
@@ -867,7 +1115,7 @@ mod tests {
         let edge_report = priv_enforcer.apply_delta(&edge_delta, now).unwrap();
         assert_eq!(edge_report.skipped_invalid, 1);
         assert_eq!(edge_report.skipped_scope, 1);
-        assert!(!edge_report.ran_nft);
+        assert!(edge_report.ran_nft);
 
         let before_td = runner.scripts.lock().unwrap().len();
         priv_enforcer.teardown().unwrap();
@@ -875,7 +1123,276 @@ mod tests {
         assert_eq!(runner.scripts.lock().unwrap().len(), before_td + 1);
         assert_eq!(
             runner.scripts.lock().unwrap().last().unwrap(),
-            "delete table inet artha\n"
+            TEARDOWN_SCRIPT
+        );
+    }
+
+    #[test]
+    fn cap_net_admin_inheritable_only_sets_bit_12_when_permitted() {
+        let cap_net_admin = 1u32 << 12;
+        let cap_net_raw = 1u32 << 13;
+        assert_eq!(
+            enable_cap_net_admin_inheritable(cap_net_admin, 0),
+            Some(cap_net_admin)
+        );
+        assert_eq!(
+            enable_cap_net_admin_inheritable(cap_net_admin | cap_net_raw, 0),
+            Some(cap_net_admin)
+        );
+        assert_eq!(enable_cap_net_admin_inheritable(0, 0), None);
+        assert_eq!(enable_cap_net_admin_inheritable(cap_net_raw, 0), None);
+        let result = enable_cap_net_admin_inheritable(cap_net_raw | cap_net_admin, 0).unwrap();
+        assert_eq!(result & cap_net_admin, cap_net_admin);
+        assert_eq!(result & cap_net_raw, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn raise_cap_net_admin_ambient_in_pre_exec_does_not_block() {
+        use std::os::unix::process::CommandExt;
+        let status = unsafe {
+            Command::new("true")
+                .pre_exec(|| {
+                    raise_cap_net_admin_ambient();
+                    Ok(())
+                })
+                .status()
+                .unwrap()
+        };
+        assert!(status.success());
+    }
+
+    #[test]
+    fn teardown_and_flush_use_idempotent_script() {
+        let runner = MockRunner::default();
+        let allow = AntiLockoutAllowlist::with_resolv(&[], None, &[], &[], &[]).unwrap();
+        let mut enforcer = NftablesEnforcer::new(
+            EnforcementMode::Auto,
+            NodeExposure::Public,
+            vec![],
+            allow,
+            runner.clone(),
+        )
+        .unwrap();
+        enforcer.teardown().unwrap();
+        assert_eq!(
+            runner.scripts.lock().unwrap().last().unwrap(),
+            "add table inet artha\ndelete table inet artha\n"
+        );
+        flush_artha_table(&runner).unwrap();
+        assert_eq!(
+            runner.scripts.lock().unwrap().last().unwrap(),
+            TEARDOWN_SCRIPT
+        );
+    }
+
+    #[test]
+    fn from_resolv_sources_merges_stub_and_upstream_nameservers() {
+        let sources = [
+            "nameserver 127.0.0.53\n",
+            "nameserver 1.1.1.1\nnameserver 9.9.9.9\nnameserver 1.1.1.1\n",
+        ];
+        let allow =
+            AntiLockoutAllowlist::from_resolv_sources(&[], None, &sources, &[], &[]).unwrap();
+        for raw in ["127.0.0.53", "1.1.1.1", "9.9.9.9"] {
+            assert!(
+                allow.is_protected(raw.parse().unwrap()),
+                "not protected: {raw}"
+            );
+        }
+        let v4 = allow.minimal_v4_cidrs();
+        assert!(v4.contains(&"1.1.1.1/32".to_string()));
+        assert!(v4.contains(&"9.9.9.9/32".to_string()));
+    }
+
+    #[test]
+    fn refresh_context_updates_allowlist_and_removes_protected_ip() {
+        let runner = MockRunner::default();
+        let allow = AntiLockoutAllowlist::with_resolv(&[], None, &[], &[], &[]).unwrap();
+        let mut enforcer = NftablesEnforcer::new(
+            EnforcementMode::Auto,
+            NodeExposure::Public,
+            vec![],
+            allow,
+            runner.clone(),
+        )
+        .unwrap();
+        let now = Utc::now();
+        let delta = BanSyncDelta {
+            version: 1,
+            bans: vec![
+                ban("203.0.113.70", BanSource::Auto, BanScope::AllNodes, None),
+                ban("203.0.113.71", BanSource::Auto, BanScope::AllNodes, None),
+                ban("203.0.113.72", BanSource::Auto, BanScope::PublicNodes, None),
+            ],
+            revoked_ips: vec![],
+            full_sync: true,
+        };
+        enforcer.apply_delta(&delta, now).unwrap();
+        let new_allow =
+            AntiLockoutAllowlist::with_resolv(&[], None, &[], &[], &["203.0.113.70".to_string()])
+                .unwrap();
+        let scope_changed = enforcer
+            .refresh_context(NodeExposure::Private, vec![], new_allow, now)
+            .unwrap();
+        assert!(scope_changed);
+        let script = runner.scripts.lock().unwrap().last().unwrap().clone();
+        assert!(script.contains("add table inet artha"));
+        assert!(script.contains("203.0.113.70/32"));
+        let blocked_line = script
+            .lines()
+            .find(|line| line.starts_with("add element inet artha blocked_v4"))
+            .unwrap();
+        assert!(blocked_line.contains("203.0.113.71"));
+        assert!(!blocked_line.contains("203.0.113.70"));
+        assert!(!blocked_line.contains("203.0.113.72"));
+    }
+
+    #[test]
+    fn delta_retries_full_script_and_full_sync_always_recreates_table() {
+        #[derive(Clone, Default)]
+        struct FailNextRunner {
+            scripts: Arc<Mutex<Vec<String>>>,
+            fail_next: Arc<Mutex<usize>>,
+        }
+        impl NftRunner for FailNextRunner {
+            fn run_script(&self, script: &str) -> Result<()> {
+                self.scripts.lock().unwrap().push(script.to_string());
+                let mut fail_next = self.fail_next.lock().unwrap();
+                if *fail_next > 0 {
+                    *fail_next -= 1;
+                    bail!("nft mock failure (simula flush ruleset externo)");
+                }
+                Ok(())
+            }
+        }
+        let runner = FailNextRunner::default();
+        let allow = AntiLockoutAllowlist::with_resolv(&[], None, &[], &[], &[]).unwrap();
+        let mut enforcer = NftablesEnforcer::new(
+            EnforcementMode::Auto,
+            NodeExposure::Public,
+            vec![],
+            allow,
+            runner.clone(),
+        )
+        .unwrap();
+        let now = Utc::now();
+        let initial = BanSyncDelta {
+            version: 1,
+            bans: vec![ban(
+                "203.0.113.80",
+                BanSource::Auto,
+                BanScope::AllNodes,
+                None,
+            )],
+            revoked_ips: vec![],
+            full_sync: true,
+        };
+        enforcer.apply_delta(&initial, now).unwrap();
+        let before = runner.scripts.lock().unwrap().len();
+        let repeated_full = enforcer.apply_delta(&initial, now).unwrap();
+        assert!(repeated_full.ran_nft);
+        let scripts = runner.scripts.lock().unwrap();
+        assert_eq!(scripts.len(), before + 1);
+        assert!(scripts.last().unwrap().contains("add table inet artha"));
+        drop(scripts);
+
+        // Incremental delta: first attempt fails, single retry with full script recovers.
+        *runner.fail_next.lock().unwrap() = 1;
+        let incremental = BanSyncDelta {
+            version: 2,
+            bans: vec![],
+            revoked_ips: vec!["203.0.113.80".into()],
+            full_sync: false,
+        };
+        let before = runner.scripts.lock().unwrap().len();
+        let report = enforcer.apply_delta(&incremental, now).unwrap();
+        assert!(report.ran_nft);
+        let scripts = runner.scripts.lock().unwrap();
+        assert_eq!(scripts.len(), before + 2);
+        assert!(!scripts[before].contains("add table inet artha"));
+        assert!(scripts[before + 1].contains("add table inet artha"));
+        drop(scripts);
+
+        // Periodic reconciliation recreates table even on empty incremental delta.
+        let empty = BanSyncDelta {
+            version: 2,
+            bans: vec![],
+            revoked_ips: vec![],
+            full_sync: false,
+        };
+        let before = runner.scripts.lock().unwrap().len();
+        let periodic = enforcer
+            .apply_delta(&empty, now + chrono::Duration::seconds(301))
+            .unwrap();
+        assert!(periodic.ran_nft);
+        let scripts = runner.scripts.lock().unwrap();
+        assert_eq!(scripts.len(), before + 1);
+        assert!(scripts.last().unwrap().contains("add table inet artha"));
+    }
+
+    #[test]
+    fn long_ban_is_noop_then_renews_before_clamp_expires() {
+        let runner = MockRunner::default();
+        let allow = AntiLockoutAllowlist::with_resolv(&[], None, &[], &[], &[]).unwrap();
+        let mut enforcer = NftablesEnforcer::new(
+            EnforcementMode::Auto,
+            NodeExposure::Public,
+            vec![],
+            allow,
+            runner.clone(),
+        )
+        .unwrap();
+        let t0 = Utc::now();
+        let expires = t0 + chrono::Duration::seconds(MAX_NFT_TIMEOUT_SECS * 3);
+        let full = BanSyncDelta {
+            version: 1,
+            bans: vec![ban(
+                "203.0.113.90",
+                BanSource::Auto,
+                BanScope::AllNodes,
+                Some(expires),
+            )],
+            revoked_ips: vec![],
+            full_sync: true,
+        };
+        enforcer.apply_delta(&full, t0).unwrap();
+        assert!(runner
+            .scripts
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .contains("timeout 4000000s"));
+
+        let empty_incremental = BanSyncDelta {
+            version: 2,
+            bans: vec![],
+            revoked_ips: vec![],
+            full_sync: false,
+        };
+        let report = enforcer
+            .apply_delta(&empty_incremental, t0 + chrono::Duration::seconds(10))
+            .unwrap();
+        assert!(!report.ran_nft);
+
+        let renew_at = t0 + chrono::Duration::seconds(2_500_000);
+        let report = enforcer.apply_delta(&empty_incremental, renew_at).unwrap();
+        assert!(report.ran_nft);
+        assert!(runner
+            .scripts
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .contains("timeout 4000000s"));
+        let entry = enforcer
+            .enforced
+            .get(&"203.0.113.90".parse().unwrap())
+            .unwrap();
+        assert_eq!(
+            entry.kernel_expires_at,
+            Some(renew_at + chrono::Duration::seconds(MAX_NFT_TIMEOUT_SECS))
         );
     }
 }
