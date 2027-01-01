@@ -1,11 +1,17 @@
 use crate::arp_watch::collect_arp_table;
 use crate::auth_watch::AuthWatcher;
+use crate::firewall::{
+    parse_ip_or_cidr, AntiLockoutAllowlist, BanEnforcer, NftablesEnforcer, NoopEnforcer,
+    SystemNftRunner,
+};
 use crate::packet_sniffer::PacketSniffer;
 use crate::proc_net::collect_sockets;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use artha_common::classifier::{classify_ip, is_virtual_docker_iface};
 use artha_common::config::{EnforcementMode, NodeExposure};
-use artha_common::{AgentMessage, DeviceCapabilities, DeviceInfo, IpScope, TelemetryBatch};
+use artha_common::{
+    AgentMessage, DeviceCapabilities, DeviceInfo, HubMessage, IpScope, TelemetryBatch,
+};
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::BTreeSet;
@@ -31,6 +37,8 @@ pub struct AgentConfig {
     pub enable_pcap: bool,
     pub enable_auth: bool,
     pub exposure: NodeExposure,
+    pub enforcement: EnforcementMode,
+    pub allowlist: Vec<String>,
     pub tags: Vec<String>,
 }
 
@@ -184,6 +192,45 @@ fn parse_proc_route_gateway(contents: &str) -> Option<(String, String)> {
         .map(|(_, iface, gateway)| (iface, gateway))
 }
 
+pub fn extract_hub_host_and_ips(hub_url: &str) -> Vec<IpAddr> {
+    let mut authority = hub_url.trim();
+    for scheme in ["ws://", "wss://", "http://", "https://"] {
+        if let Some(rest) = authority.strip_prefix(scheme) {
+            authority = rest;
+            break;
+        }
+    }
+    authority = authority.split(['/', '?', '#']).next().unwrap_or(authority);
+    if let Some((_, host_port)) = authority.rsplit_once('@') {
+        authority = host_port;
+    }
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or(bracketed)
+    } else if authority.contains(':') {
+        authority
+            .rsplit_once(':')
+            .map(|(host, _)| host)
+            .unwrap_or(authority)
+    } else {
+        authority
+    };
+
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return vec![ip.to_canonical()];
+    }
+
+    let mut ips = Vec::new();
+    if let Ok(addresses) = std::net::ToSocketAddrs::to_socket_addrs(&(host, 0)) {
+        for address in addresses {
+            let ip = address.ip().to_canonical();
+            if !ips.contains(&ip) {
+                ips.push(ip);
+            }
+        }
+    }
+    ips
+}
+
 fn resolve_exposure(configured: NodeExposure, non_docker_ips: &[String]) -> NodeExposure {
     if configured != NodeExposure::Auto {
         return configured;
@@ -205,6 +252,60 @@ fn resolve_exposure(configured: NodeExposure, non_docker_ips: &[String]) -> Node
 }
 
 pub async fn run_agent(cfg: AgentConfig) -> Result<()> {
+    for raw in &cfg.allowlist {
+        parse_ip_or_cidr(raw).with_context(|| {
+            format!("entrada inválida na allowlist configurada pelo usuário: {raw}")
+        })?;
+    }
+
+    let (local_ip_strings, non_docker_ips, subnets) = collect_network_addresses();
+    let local_ips: Vec<IpAddr> = local_ip_strings
+        .iter()
+        .filter_map(|raw| raw.parse().ok())
+        .map(|ip: IpAddr| ip.to_canonical())
+        .collect();
+    let gateway = fs::read_to_string("/proc/net/route")
+        .ok()
+        .and_then(|route| parse_proc_route_gateway(&route))
+        .and_then(|(_, ip)| ip.parse::<IpAddr>().ok())
+        .map(|ip| ip.to_canonical());
+    let hub_ips = extract_hub_host_and_ips(&cfg.hub_url);
+    let exposure = resolve_exposure(cfg.exposure, &non_docker_ips);
+    let mut enforcer: Box<dyn BanEnforcer> = if cfg.enforcement == EnforcementMode::Passive {
+        Box::new(NoopEnforcer)
+    } else {
+        let resolv_contents = fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+        match AntiLockoutAllowlist::from_resolv(
+            &local_ips,
+            gateway,
+            &resolv_contents,
+            &hub_ips,
+            &cfg.allowlist,
+        ) {
+            Ok(allowlist) => {
+                match NftablesEnforcer::new(
+                    cfg.enforcement,
+                    exposure,
+                    subnets.clone(),
+                    allowlist,
+                    SystemNftRunner,
+                ) {
+                    Ok(enforcer) => Box::new(enforcer),
+                    Err(error) => {
+                        warn!(
+                            "Falha ao inicializar nftables ({error:#}); degradando para modo passive"
+                        );
+                        Box::new(NoopEnforcer)
+                    }
+                }
+            }
+            Err(error) => {
+                warn!("Falha ao montar allowlist anti-lockout ({error:#}); degradando para modo passive");
+                Box::new(NoopEnforcer)
+            }
+        }
+    };
+
     let sniffer = if cfg.enable_pcap {
         match PacketSniffer::try_start() {
             Ok(Some(s)) => {
@@ -232,21 +333,48 @@ pub async fn run_agent(cfg: AgentConfig) -> Result<()> {
     };
 
     let mut backoff_secs = 1u64;
+    let mut last_ban_version = 0u64;
     loop {
-        match connect_and_stream(&cfg, sniffer.as_ref(), auth_watcher.as_mut()).await {
-            Ok(()) => {
-                info!("Conexão encerrada pelo Hub; reconectando...");
-                backoff_secs = 1;
+        tokio::select! {
+            result = connect_and_stream(
+                &cfg,
+                sniffer.as_ref(),
+                auth_watcher.as_mut(),
+                enforcer.as_mut(),
+                &mut last_ban_version,
+            ) => {
+                match result {
+                    Ok(()) => {
+                        info!("Conexão encerrada pelo Hub; reconectando...");
+                        backoff_secs = 1;
+                    }
+                    Err(e) => {
+                        error!(
+                            "Erro na conexão com o Hub ({}): {e:#}. Tentando novamente em {backoff_secs}s",
+                            cfg.hub_url
+                        );
+                    }
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                    _ = tokio::signal::ctrl_c() => {
+                        info!("Encerrando Artha Agent...");
+                        if let Err(error) = enforcer.teardown() {
+                            warn!("Falha ao remover tabela nftables artha: {error:#}");
+                        }
+                        return Ok(());
+                    }
+                }
+                backoff_secs = (backoff_secs * 2).min(15);
             }
-            Err(e) => {
-                error!(
-                    "Erro na conexão com o Hub ({}): {e:#}. Tentando novamente em {backoff_secs}s",
-                    cfg.hub_url
-                );
+            _ = tokio::signal::ctrl_c() => {
+                info!("Encerrando Artha Agent...");
+                if let Err(error) = enforcer.teardown() {
+                    warn!("Falha ao remover tabela nftables artha: {error:#}");
+                }
+                return Ok(());
             }
         }
-        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
-        backoff_secs = (backoff_secs * 2).min(15);
     }
 }
 
@@ -254,6 +382,8 @@ async fn connect_and_stream(
     cfg: &AgentConfig,
     sniffer: Option<&PacketSniffer>,
     mut auth_watcher: Option<&mut AuthWatcher>,
+    enforcer: &mut dyn BanEnforcer,
+    last_ban_version: &mut u64,
 ) -> Result<()> {
     let mut request = cfg.hub_url.as_str().into_client_request()?;
     if let Some(token) = &cfg.token {
@@ -299,7 +429,7 @@ async fn connect_and_stream(
         last_seen: now,
         online: true,
         exposure: resolve_exposure(cfg.exposure, &non_docker_ips),
-        enforcement: EnforcementMode::Passive,
+        enforcement: enforcer.mode(),
         tags: cfg.tags.clone(),
         subnets,
         gateway_ip: gateway.map(|(_, ip)| ip),
@@ -308,9 +438,19 @@ async fn connect_and_stream(
 
     let reg_json = serde_json::to_string(&AgentMessage::Register(device_info))?;
     write.send(Message::Text(reg_json.into())).await?;
+    if enforcer.mode() != EnforcementMode::Passive && *last_ban_version > 0 {
+        let request = serde_json::to_string(&AgentMessage::BanSyncRequest {
+            device_id: cfg.device_id.clone(),
+            since_version: *last_ban_version,
+        })?;
+        write.send(Message::Text(request.into())).await?;
+    }
 
     let mut ticker = interval(Duration::from_millis(cfg.poll_ms.max(200)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut ban_ticker = interval(Duration::from_secs(60));
+    ban_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ban_ticker.tick().await;
 
     loop {
         tokio::select! {
@@ -343,6 +483,13 @@ async fn connect_and_stream(
                 let payload = serde_json::to_string(&AgentMessage::Telemetry(batch))?;
                 write.send(Message::Text(payload.into())).await?;
             }
+            _ = ban_ticker.tick(), if enforcer.mode() != EnforcementMode::Passive => {
+                let request = serde_json::to_string(&AgentMessage::BanSyncRequest {
+                    device_id: cfg.device_id.clone(),
+                    since_version: *last_ban_version,
+                })?;
+                write.send(Message::Text(request.into())).await?;
+            }
             incoming = read.next() => {
                 match incoming {
                     Some(Ok(Message::Ping(data))) => {
@@ -352,6 +499,30 @@ async fn connect_and_stream(
                         return Ok(());
                     }
                     Some(Err(e)) => return Err(e.into()),
+                    Some(Ok(Message::Text(text))) => {
+                        match serde_json::from_str::<HubMessage>(text.as_str()) {
+                            Ok(HubMessage::BanSync(delta)) => {
+                                if enforcer.mode() == EnforcementMode::Passive {
+                                    continue;
+                                }
+                                match enforcer.apply_delta(&delta, Utc::now()) {
+                                    Ok(_) => {
+                                        *last_ban_version = if delta.full_sync {
+                                            delta.version
+                                        } else {
+                                            (*last_ban_version).max(delta.version)
+                                        };
+                                    }
+                                    Err(error) => {
+                                        warn!("Falha ao aplicar BanSync: {error:#}; mantendo versão para retry");
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                warn!("Mensagem Hub inválida ignorada: {error}");
+                            }
+                        }
+                    }
                     Some(Ok(_)) => {}
                 }
             }
@@ -405,5 +576,302 @@ mod tests {
             load_or_create_device_id(Some("  dev-abc  ".into())),
             "dev-abc"
         );
+    }
+
+    #[test]
+    fn extracts_hub_ips_from_url_variants() {
+        assert_eq!(
+            extract_hub_host_and_ips("ws://203.0.113.5:8787/ws/agent"),
+            vec!["203.0.113.5".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(
+            extract_hub_host_and_ips("wss://[2001:db8::1]:443/ws/agent?token=abc"),
+            vec!["2001:db8::1".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(
+            extract_hub_host_and_ips("https://user:pass@198.51.100.7:8443/path#frag"),
+            vec!["198.51.100.7".parse::<IpAddr>().unwrap()]
+        );
+    }
+
+    #[derive(Clone, Default)]
+    struct TestNftRunner {
+        scripts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl crate::firewall::NftRunner for TestNftRunner {
+        fn run_script(&self, script: &str) -> Result<()> {
+            self.scripts.lock().unwrap().push(script.to_string());
+            Ok(())
+        }
+    }
+
+    fn test_agent_cfg(hub_url: String, enforcement: EnforcementMode) -> AgentConfig {
+        AgentConfig {
+            hub_url,
+            token: None,
+            device_name: "test-node".into(),
+            device_id: "test-id".into(),
+            poll_ms: 5_000,
+            enable_pcap: false,
+            enable_auth: false,
+            exposure: NodeExposure::Public,
+            enforcement,
+            allowlist: Vec::new(),
+            tags: Vec::new(),
+        }
+    }
+
+    fn test_ban(
+        ip: &str,
+        source: artha_common::BanSource,
+        version: u64,
+    ) -> artha_common::NetworkBan {
+        let now = Utc::now();
+        artha_common::NetworkBan {
+            ip: ip.into(),
+            scope: artha_common::BanScope::AllNodes,
+            source,
+            reason: "test".into(),
+            offense_count: 1,
+            created_at: now,
+            updated_at: now,
+            expires_at: None,
+            active: true,
+            version,
+            origin_device_id: None,
+        }
+    }
+
+    async fn read_agent_msg(
+        ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    ) -> AgentMessage {
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let Message::Text(text) = msg {
+                return serde_json::from_str(text.as_str()).unwrap();
+            }
+        }
+    }
+
+    async fn send_hub_msg(
+        ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        msg: &artha_common::HubMessage,
+    ) {
+        let json = serde_json::to_string(msg).unwrap();
+        ws.send(Message::Text(json.into())).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ws_passive_mode_never_invokes_nft_on_ban_sync() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let AgentMessage::Register(info) = read_agent_msg(&mut ws).await else {
+                panic!("expected Register");
+            };
+            assert_eq!(info.enforcement, EnforcementMode::Passive);
+            let delta = artha_common::BanSyncDelta {
+                version: 3,
+                bans: vec![
+                    test_ban("203.0.113.40", artha_common::BanSource::Manual, 2),
+                    test_ban("203.0.113.41", artha_common::BanSource::Auto, 3),
+                ],
+                revoked_ips: vec![],
+                full_sync: true,
+            };
+            send_hub_msg(&mut ws, &artha_common::HubMessage::BanSync(delta)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = ws.close(None).await;
+        });
+
+        let cfg = test_agent_cfg(format!("ws://{addr}/ws/agent"), EnforcementMode::Passive);
+        let mut enforcer = NoopEnforcer;
+        let mut last_ban_version = 0;
+        connect_and_stream(&cfg, None, None, &mut enforcer, &mut last_ban_version)
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(last_ban_version, 0);
+    }
+
+    #[tokio::test]
+    async fn ws_auto_mode_applies_initial_incremental_revocation_and_full_sync() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let AgentMessage::Register(info) = read_agent_msg(&mut ws).await else {
+                panic!("expected Register");
+            };
+            assert_eq!(info.enforcement, EnforcementMode::Auto);
+
+            send_hub_msg(
+                &mut ws,
+                &artha_common::HubMessage::BanSync(artha_common::BanSyncDelta {
+                    version: 1,
+                    bans: vec![
+                        test_ban("203.0.113.40", artha_common::BanSource::Auto, 1),
+                        test_ban("127.0.0.1", artha_common::BanSource::Auto, 1),
+                        test_ban("104.16.0.1", artha_common::BanSource::Auto, 1),
+                    ],
+                    revoked_ips: vec![],
+                    full_sync: true,
+                }),
+            )
+            .await;
+            send_hub_msg(
+                &mut ws,
+                &artha_common::HubMessage::BanSync(artha_common::BanSyncDelta {
+                    version: 2,
+                    bans: vec![test_ban(
+                        "198.51.100.41",
+                        artha_common::BanSource::NodeLocal,
+                        2,
+                    )],
+                    revoked_ips: vec!["203.0.113.40".into()],
+                    full_sync: false,
+                }),
+            )
+            .await;
+            send_hub_msg(
+                &mut ws,
+                &artha_common::HubMessage::BanSync(artha_common::BanSyncDelta {
+                    version: 0,
+                    bans: vec![],
+                    revoked_ips: vec![],
+                    full_sync: true,
+                }),
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = ws.close(None).await;
+        });
+
+        let runner = TestNftRunner::default();
+        let allow = AntiLockoutAllowlist::with_resolv(&[], None, &[], &[], &[]).unwrap();
+        let mut enforcer = NftablesEnforcer::new(
+            EnforcementMode::Auto,
+            NodeExposure::Public,
+            vec![],
+            allow,
+            runner.clone(),
+        )
+        .unwrap();
+        let cfg = test_agent_cfg(format!("ws://{addr}/ws/agent"), EnforcementMode::Auto);
+        let mut last_ban_version = 0;
+        connect_and_stream(&cfg, None, None, &mut enforcer, &mut last_ban_version)
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        let scripts = runner.scripts.lock().unwrap();
+        // bootstrap + initial + incremental + empty full_sync
+        assert_eq!(scripts.len(), 4);
+        assert!(scripts[1].contains("203.0.113.40"));
+        assert!(!scripts[1].contains("127.0.0.1"));
+        assert!(!scripts[1].contains("104.16.0.1"));
+        assert!(scripts[2].contains("198.51.100.41"));
+        assert!(!scripts[2].contains("203.0.113.40"));
+        assert!(!scripts[3].contains("add element"));
+        assert_eq!(last_ban_version, 0);
+    }
+
+    #[tokio::test]
+    async fn ws_manual_mode_enforces_only_manual_bans() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let AgentMessage::Register(info) = read_agent_msg(&mut ws).await else {
+                panic!("expected Register");
+            };
+            assert_eq!(info.enforcement, EnforcementMode::Manual);
+            send_hub_msg(
+                &mut ws,
+                &artha_common::HubMessage::BanSync(artha_common::BanSyncDelta {
+                    version: 4,
+                    bans: vec![
+                        test_ban("203.0.113.50", artha_common::BanSource::Manual, 4),
+                        test_ban("203.0.113.51", artha_common::BanSource::Auto, 4),
+                        test_ban("203.0.113.52", artha_common::BanSource::NodeLocal, 4),
+                    ],
+                    revoked_ips: vec![],
+                    full_sync: true,
+                }),
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = ws.close(None).await;
+        });
+
+        let runner = TestNftRunner::default();
+        let allow = AntiLockoutAllowlist::with_resolv(&[], None, &[], &[], &[]).unwrap();
+        let mut enforcer = NftablesEnforcer::new(
+            EnforcementMode::Manual,
+            NodeExposure::Public,
+            vec![],
+            allow,
+            runner.clone(),
+        )
+        .unwrap();
+        let cfg = test_agent_cfg(format!("ws://{addr}/ws/agent"), EnforcementMode::Manual);
+        let mut last_ban_version = 0;
+        connect_and_stream(&cfg, None, None, &mut enforcer, &mut last_ban_version)
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        let scripts = runner.scripts.lock().unwrap();
+        assert_eq!(scripts.len(), 2);
+        assert!(scripts[1].contains("203.0.113.50"));
+        assert!(!scripts[1].contains("203.0.113.51"));
+        assert!(!scripts[1].contains("203.0.113.52"));
+        assert_eq!(last_ban_version, 4);
+    }
+
+    #[tokio::test]
+    async fn ws_reconnect_sends_ban_sync_request_with_last_version() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            assert!(matches!(
+                read_agent_msg(&mut ws).await,
+                AgentMessage::Register(_)
+            ));
+            let req = read_agent_msg(&mut ws).await;
+            assert!(matches!(
+                req,
+                AgentMessage::BanSyncRequest { device_id, since_version: 7 } if device_id == "test-id"
+            ));
+            let _ = ws.close(None).await;
+        });
+
+        let runner = TestNftRunner::default();
+        let allow = AntiLockoutAllowlist::with_resolv(&[], None, &[], &[], &[]).unwrap();
+        let mut enforcer = NftablesEnforcer::new(
+            EnforcementMode::Auto,
+            NodeExposure::Public,
+            vec![],
+            allow,
+            runner,
+        )
+        .unwrap();
+        let cfg = test_agent_cfg(format!("ws://{addr}/ws/agent"), EnforcementMode::Auto);
+        let mut last_ban_version = 7;
+        connect_and_stream(&cfg, None, None, &mut enforcer, &mut last_ban_version)
+            .await
+            .unwrap();
+        server.await.unwrap();
     }
 }

@@ -1,5 +1,6 @@
 mod arp_watch;
 mod auth_watch;
+mod firewall;
 mod packet_sniffer;
 mod proc_net;
 mod transport;
@@ -55,6 +56,10 @@ struct Cli {
 
     #[arg(long, env = "ARTHA_EXPOSURE", value_parser = ["auto", "public", "private", "overlay"])]
     exposure: Option<String>,
+    #[arg(long, env = "ARTHA_ENFORCEMENT", value_parser = ["passive", "manual", "auto"])]
+    enforcement: Option<String>,
+    #[arg(long, env = "ARTHA_ALLOWLIST", value_delimiter = ',')]
+    allowlist: Option<Vec<String>>,
     #[arg(long = "tag", env = "ARTHA_TAGS", value_delimiter = ',')]
     tags: Option<Vec<String>>,
 }
@@ -76,9 +81,13 @@ async fn main() -> Result<()> {
         Some(_) => NodeExposure::Auto,
         None => file.exposure.unwrap_or_default(),
     };
-    if file.enforcement.unwrap_or_default() != EnforcementMode::Passive {
-        tracing::warn!("A Fase 1 opera em modo passivo");
-    }
+    let enforcement = match cli.enforcement.as_deref() {
+        Some("manual") => EnforcementMode::Manual,
+        Some("auto") => EnforcementMode::Auto,
+        Some("passive") => EnforcementMode::Passive,
+        Some(_) => EnforcementMode::Passive,
+        None => file.enforcement.unwrap_or_default(),
+    };
     let cfg = AgentConfig {
         hub_url: cli
             .hub_url
@@ -95,6 +104,8 @@ async fn main() -> Result<()> {
         enable_pcap: !cli.no_pcap && cli.pcap.or(file.pcap).unwrap_or(true),
         enable_auth: !cli.no_auth && cli.auth.or(file.auth).unwrap_or(true),
         exposure,
+        enforcement,
+        allowlist: cli.allowlist.or(file.allowlist).unwrap_or_default(),
         tags: cli.tags.or(file.tags).unwrap_or_default(),
     };
 

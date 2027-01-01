@@ -21,6 +21,8 @@ hub_url = "wss://artha.exemplo.com/ws/agent"
 device_name = "vps"
 exposure = "public"
 enforcement = "passive"
+# Modos: "passive" (padrão absoluto), "manual" ou "auto".
+# allowlist = ["203.0.113.10", "10.20.0.0/16"]
 tags = ["vps", "producao"]
 poll_ms = 500
 pcap = true

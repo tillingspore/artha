@@ -9,11 +9,29 @@ if [[ ! -x "$AGENT_BIN" ]]; then
   (cd "$ROOT_DIR" && cargo build --release --bin artha-agent)
 fi
 
-echo "[artha] Aplicando capacidade de menor privilégio (cap_net_raw=ep) em:"
-echo "        $AGENT_BIN"
+ENFORCE=false
+if [[ "${1:-}" == "--enforce" ]]; then
+  ENFORCE=true
+elif [[ $# -gt 0 ]]; then
+  echo "[artha] Uso: $0 [--enforce]" >&2
+  exit 2
+fi
+
+if [[ "$ENFORCE" == true ]]; then
+  echo "[artha] AVISO: --enforce concede cap_net_admin e ativa a aplicação opt-in de bans via nftables."
+  echo "[artha] Isso pode interferir no tráfego. O modo padrão permanece passive."
+  echo "[artha] Aplicando cap_net_raw,cap_net_admin=ep em:"
+  echo "        $AGENT_BIN"
+  sudo setcap cap_net_raw,cap_net_admin=ep "$AGENT_BIN"
+else
+  echo "[artha] Aplicando capacidade de menor privilégio (cap_net_raw=ep) em:"
+  echo "        $AGENT_BIN"
+  sudo setcap cap_net_raw=ep "$AGENT_BIN"
+fi
 echo "[artha] Isso permite captura passiva via AF_PACKET (fluxos UDP P2P, Port Scan SYN/Stealth e Flood)"
-echo "        sem executar o processo inteiro como root e sem conceder cap_net_admin."
-sudo setcap cap_net_raw=ep "$AGENT_BIN"
+if [[ "$ENFORCE" == false ]]; then
+  echo "        sem executar o processo inteiro como root e sem conceder cap_net_admin."
+fi
 
 echo "[artha] Verificando capacidades:"
 getcap "$AGENT_BIN"
