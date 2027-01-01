@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use tokio::sync::broadcast;
-use tracing::warn;
+use tracing::{error, warn};
 
 const MAX_IN_MEMORY_ALERTS: usize = 500;
 
@@ -127,14 +127,21 @@ impl AppState {
             alerts_map.insert(a.id.clone(), a);
         }
         let reputation = reconcile_persisted_reputation(&storage, MAX_REPUTATION_ENTRIES);
-        let persisted_bans = match storage.load_network_bans() {
-            Ok(bans) => bans,
-            Err(error) => {
-                warn!("Falha ao carregar bans de rede: {error}");
-                Vec::new()
+        let (persisted_bans, persisted_ban_version) =
+            match storage.load_network_bans_with_max_version() {
+                Ok(value) => value,
+                Err(error) => {
+                    error!("Falha ao carregar bans de rede: {error}");
+                    (Vec::new(), 0)
+                }
+            };
+        let (ban_store, evicted_bans) =
+            BanStore::from_persisted_with_version(persisted_bans, persisted_ban_version);
+        for ip in evicted_bans {
+            if let Err(err) = storage.delete_network_ban(&ip) {
+                warn!("Falha ao remover ban excedente {ip}: {err}");
             }
-        };
-        let ban_store = BanStore::from_persisted(persisted_bans);
+        }
         let (ban_tx, _) = broadcast::channel(256);
 
         Arc::new(Self {
@@ -619,11 +626,12 @@ impl AppState {
             )));
         }
         let mut bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
-        let ban = bans.preview_manual_ban(&normalized, scope, duration_secs, reason, Utc::now())?;
+        let (ban, evicted_ip) =
+            bans.preview_manual_ban(&normalized, scope, duration_secs, reason, Utc::now())?;
         self.storage
-            .upsert_network_ban(&ban)
+            .upsert_network_ban_with_eviction(&ban, evicted_ip.as_deref())
             .map_err(|e| BanError::Storage(format!("falha ao persistir ban: {e}")))?;
-        bans.commit_ban(ban.clone());
+        bans.commit_ban_with_eviction(ban.clone(), evicted_ip);
         drop(bans);
         drop(reputation);
         self.publish_ban(ban.clone());
@@ -634,7 +642,7 @@ impl AppState {
         let mut bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
         let ban = bans.preview_unban(ip, Utc::now())?;
         self.storage
-            .upsert_network_ban(&ban)
+            .upsert_network_ban_with_eviction(&ban, None)
             .map_err(|e| BanError::Storage(format!("falha ao persistir revogação: {e}")))?;
         bans.commit_ban(ban.clone());
         drop(bans);
@@ -688,7 +696,7 @@ impl AppState {
             return Ok(None);
         }
         let mut bans = self.bans.lock().unwrap_or_else(|e| e.into_inner());
-        let ban = bans.preview_progressive_ban(
+        let preview = bans.preview_progressive_ban(
             ip,
             origin_device_id,
             exposure,
@@ -698,10 +706,13 @@ impl AppState {
             reason,
             now,
         )?;
+        let Some((ban, evicted_ip)) = preview else {
+            return Ok(None);
+        };
         self.storage
-            .upsert_network_ban(&ban)
+            .upsert_network_ban_with_eviction(&ban, evicted_ip.as_deref())
             .map_err(|e| BanError::Storage(format!("falha ao persistir ban: {e}")))?;
-        bans.commit_ban(ban.clone());
+        bans.commit_ban_with_eviction(ban.clone(), evicted_ip);
         drop(bans);
         drop(reputation);
         self.publish_ban(ban.clone());
@@ -1306,6 +1317,11 @@ mod tests {
             first_exp >= before + chrono::Duration::seconds(300)
                 && first_exp <= after + chrono::Duration::seconds(300)
         );
+        assert!(state
+            .report_local_block("local-pc", ip, 60, "scan", now)
+            .unwrap()
+            .is_none());
+        state.unban_ip(ip).unwrap();
         let before2 = Utc::now();
         let second = state
             .report_local_block("local-pc", ip, 60, "scan", now)
@@ -1350,7 +1366,7 @@ mod tests {
         state.upsert_alert(rep_alert("auto-a3", ip, AlertSeverity::Critical, 1));
         let bans = state.list_bans(true, None, None);
         assert_eq!(bans.len(), 1);
-        assert_eq!(bans[0].offense_count, 2);
+        assert_eq!(bans[0].offense_count, 1);
     }
 
     #[test]
@@ -1370,5 +1386,25 @@ mod tests {
         assert!(state.reputation_detail(ip, 10).unwrap().is_none());
         assert!(state.storage.load_ip_reputations().unwrap().is_empty());
         assert!(state.list_bans(true, None, None).iter().any(|b| b.ip == ip));
+    }
+
+    #[test]
+    fn repeated_updates_of_same_alert_do_not_escalate_active_ban() {
+        let state = new_state(Storage::open_in_memory().unwrap());
+        state.register_device(device_with_exposure(
+            "rep-dev",
+            NodeExposure::Public,
+            vec![],
+        ));
+        let ip = "203.0.113.165";
+        state.upsert_alert(rep_alert("same-alert", ip, AlertSeverity::Critical, 1));
+        assert!(state.list_bans(false, None, None).is_empty());
+        for count in 2..=6 {
+            state.upsert_alert(rep_alert("same-alert", ip, AlertSeverity::Critical, count));
+        }
+        let bans = state.list_bans(true, None, None);
+        assert_eq!(bans.len(), 1);
+        assert_eq!(bans[0].offense_count, 1);
+        assert!(bans[0].expires_at.is_some());
     }
 }

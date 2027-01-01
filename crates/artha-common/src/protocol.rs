@@ -152,6 +152,7 @@ mod tests {
             version: 1,
             bans: vec![ban.clone()],
             revoked_ips: vec!["198.51.100.1".into()],
+            full_sync: true,
         });
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(json["type"], "ban_sync");
@@ -161,8 +162,15 @@ mod tests {
                 assert_eq!(delta.version, 1);
                 assert_eq!(delta.bans, vec![ban.clone()]);
                 assert_eq!(delta.revoked_ips, vec!["198.51.100.1".to_string()]);
+                assert!(delta.full_sync);
             }
         }
+
+        let legacy: BanSyncDelta = serde_json::from_value(serde_json::json!({
+            "version": 1, "bans": [], "revoked_ips": []
+        }))
+        .unwrap();
+        assert!(!legacy.full_sync);
 
         let event = DashboardEvent::BanUpsert(ban);
         let json = serde_json::to_value(&event).unwrap();

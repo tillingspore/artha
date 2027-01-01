@@ -4,6 +4,50 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::net::IpAddr;
 
+pub fn canonicalize_cidr(cidr: &str) -> Result<String, String> {
+    let mut parts = cidr.trim().split('/');
+    let (Some(ip_part), Some(prefix_part), None) = (parts.next(), parts.next(), parts.next())
+    else {
+        return Err(format!("CIDR inválido: {cidr}"));
+    };
+    let ip: IpAddr = ip_part
+        .parse()
+        .map_err(|_| format!("CIDR inválido: {cidr}"))?;
+    if prefix_part.is_empty() || !prefix_part.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("CIDR inválido: {cidr}"));
+    }
+    let prefix: u32 = prefix_part
+        .parse()
+        .map_err(|_| format!("CIDR inválido: {cidr}"))?;
+    match ip {
+        IpAddr::V4(ip) if prefix <= 32 => {
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u32::MAX << (32 - prefix)
+            };
+            Ok(format!(
+                "{}/{}",
+                std::net::Ipv4Addr::from(u32::from(ip) & mask),
+                prefix
+            ))
+        }
+        IpAddr::V6(ip) if prefix <= 128 => {
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u128::MAX << (128 - prefix)
+            };
+            Ok(format!(
+                "{}/{}",
+                std::net::Ipv6Addr::from(u128::from(ip) & mask),
+                prefix
+            ))
+        }
+        _ => Err(format!("CIDR inválido: {cidr}")),
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeviceCapabilities {
     pub proc_sockets: bool,
@@ -456,8 +500,7 @@ impl BanScope {
                 let Some(cidr) = other.strip_prefix("lan:") else {
                     return Err(format!("escopo de ban inválido: {other}"));
                 };
-                validate_cidr(cidr)?;
-                Ok(BanScope::LanSubnet(cidr.to_string()))
+                Ok(BanScope::LanSubnet(canonicalize_cidr(cidr)?))
             }
         }
     }
@@ -466,37 +509,13 @@ impl BanScope {
         match self {
             BanScope::AllNodes => true,
             BanScope::PublicNodes => exposure == NodeExposure::Public,
-            BanScope::LanSubnet(cidr) => subnets.iter().any(|subnet| subnet == cidr),
+            BanScope::LanSubnet(cidr) => canonicalize_cidr(cidr).ok().is_some_and(|wanted| {
+                subnets
+                    .iter()
+                    .any(|subnet| canonicalize_cidr(subnet).ok().as_deref() == Some(&wanted))
+            }),
         }
     }
-}
-
-fn validate_cidr(cidr: &str) -> Result<(), String> {
-    let mut parts = cidr.split('/');
-    let (Some(ip_part), Some(prefix_part), None) = (parts.next(), parts.next(), parts.next())
-    else {
-        return Err(format!("CIDR inválido: {cidr}"));
-    };
-    if ip_part.is_empty() || prefix_part.is_empty() {
-        return Err(format!("CIDR inválido: {cidr}"));
-    }
-    let ip: IpAddr = ip_part
-        .parse()
-        .map_err(|_| format!("CIDR inválido: {cidr}"))?;
-    if !prefix_part.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("CIDR inválido: {cidr}"));
-    }
-    let prefix: u32 = prefix_part
-        .parse()
-        .map_err(|_| format!("CIDR inválido: {cidr}"))?;
-    let max_prefix = match ip {
-        IpAddr::V4(_) => 32,
-        IpAddr::V6(_) => 128,
-    };
-    if prefix > max_prefix {
-        return Err(format!("prefixo CIDR fora de 0..={max_prefix}: {cidr}"));
-    }
-    Ok(())
 }
 
 impl std::fmt::Display for BanScope {
@@ -565,6 +584,8 @@ pub struct BanSyncDelta {
     pub version: u64,
     pub bans: Vec<NetworkBan>,
     pub revoked_ips: Vec<String>,
+    #[serde(default)]
+    pub full_sync: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -646,5 +667,20 @@ mod tests {
             assert_eq!(serde_json::from_str::<BanSource>(&json).unwrap(), source);
         }
         assert_eq!(BanSource::parse("bogus"), None);
+    }
+
+    #[test]
+    fn ban_scope_canonicalizes_host_bits_and_matches_non_canonical_subnets() {
+        let ipv4 = BanScope::parse("lan:192.168.1.10/24").unwrap();
+        assert_eq!(ipv4, BanScope::LanSubnet("192.168.1.0/24".into()));
+        assert_eq!(ipv4.as_str(), "lan:192.168.1.0/24");
+        assert!(ipv4.applies_to(NodeExposure::Private, &["192.168.1.0/24".into()]));
+
+        let ipv6 = BanScope::parse("lan:2001:0db8::1/32").unwrap();
+        assert_eq!(ipv6, BanScope::LanSubnet("2001:db8::/32".into()));
+        assert!(ipv6.applies_to(NodeExposure::Private, &["2001:0db8:0000::5/32".into()]));
+
+        assert!(BanScope::LanSubnet("192.168.1.0/24".into())
+            .applies_to(NodeExposure::Private, &["192.168.1.77/24".into()]));
     }
 }

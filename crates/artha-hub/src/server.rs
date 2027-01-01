@@ -451,6 +451,14 @@ struct BanCreateBody {
 }
 
 fn ban_error_response(error: BanError) -> Response {
+    if let BanError::Storage(message) = &error {
+        warn!("Erro interno de armazenamento em /api/bans: {message}");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "erro interno de armazenamento" })),
+        )
+            .into_response();
+    }
     let status = match &error {
         BanError::InvalidInput(_) => StatusCode::BAD_REQUEST,
         BanError::Allowlisted(_) | BanError::CapacityFull(_) => StatusCode::CONFLICT,
@@ -612,7 +620,7 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                                 reg.exposure,
                                 &reg.subnets,
                             );
-                            reg.last_ban_version = delta.version.max(reg.last_ban_version);
+                            reg.last_ban_version = if delta.full_sync { delta.version } else { delta.version.max(reg.last_ban_version) };
                             if (!delta.bans.is_empty() || !delta.revoked_ips.is_empty())
                                 && !send_hub_message(&mut sender, &HubMessage::BanSync(delta)).await
                             {
@@ -627,7 +635,7 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                                 reg.exposure,
                                 &reg.subnets,
                             );
-                            reg.last_ban_version = delta.version.max(reg.last_ban_version);
+                            reg.last_ban_version = if delta.full_sync { delta.version } else { delta.version.max(reg.last_ban_version) };
                             if !send_hub_message(&mut sender, &HubMessage::BanSync(delta)).await {
                                 break;
                             }
@@ -664,7 +672,9 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                                 let session_id = state.register_device(info);
                                 let delta = state.ban_sync_for_device(&device_id, 0);
                                 let last_ban_version = delta.version;
-                                let has_initial = !delta.bans.is_empty() || delta.version > 0;
+                                let has_initial = !delta.bans.is_empty()
+                                    || !delta.revoked_ips.is_empty()
+                                    || delta.version > 0;
                                 registered = Some(AgentRegistration {
                                     device_id,
                                     session_id,
@@ -744,8 +754,7 @@ async fn handle_agent_socket(socket: WebSocket, state: Arc<AppState>) {
                                     reg.exposure,
                                     &reg.subnets,
                                 );
-                                reg.last_ban_version =
-                                    reg.last_ban_version.max(delta.version);
+                                reg.last_ban_version = if delta.full_sync { delta.version } else { reg.last_ban_version.max(delta.version) };
                                 if !send_hub_message(&mut sender, &HubMessage::BanSync(delta))
                                     .await
                                 {
@@ -1847,6 +1856,19 @@ mod tests {
         assert!(headers.contains("access-control-allow-headers"));
         assert!(headers.contains("authorization"));
         assert!(headers.contains("content-type"));
+        let (status, headers, _) = raw_http(
+            addr,
+            "OPTIONS",
+            "/api/bans/203.0.113.1",
+            &[
+                ("Origin", "http://localhost:5173"),
+                ("Access-Control-Request-Method", "DELETE"),
+                ("Access-Control-Request-Headers", "authorization"),
+            ],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(headers.to_ascii_lowercase().contains("delete"));
         server_task.abort();
     }
 
@@ -2206,6 +2228,76 @@ mod tests {
         .await;
         assert_eq!(status, 200);
         assert!(serde_json::from_str::<serde_json::Value>(&body).is_ok());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ban_routes_enforce_cloudflare_only() {
+        use crate::cloudflare::CloudflarePolicy;
+        let state = AppState::new_with_cloudflare(
+            Storage::open_in_memory().unwrap(),
+            Some("test-token".into()),
+            "/nonexistent/web/dist".into(),
+            false,
+            Arc::new(artha_common::ThreatIntelDb::empty()),
+            false,
+            CloudflarePolicy {
+                enabled: true,
+                bypass_localhost: false,
+                trusted_proxies: vec![("127.0.0.1".parse().unwrap(), 32)],
+                ..Default::default()
+            },
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = build_router(state).into_make_service_with_connect_info::<SocketAddr>();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let headers = [("Authorization", "Bearer test-token")];
+        for path in ["/api/bans", "/api/bans/sync", "/api/bans/203.0.113.1"] {
+            assert_eq!(raw_http(addr, "GET", path, &headers).await.0, 403);
+        }
+        assert_eq!(raw_http(addr, "POST", "/api/bans", &headers).await.0, 403);
+        assert_eq!(
+            raw_http(addr, "DELETE", "/api/bans/203.0.113.1", &headers)
+                .await
+                .0,
+            403
+        );
+
+        let cf_headers = [
+            ("Authorization", "Bearer test-token"),
+            ("CF-Connecting-IP", "203.0.113.99"),
+            ("CF-Ray", "test-ray"),
+        ];
+        assert_eq!(raw_http(addr, "GET", "/api/bans", &cf_headers).await.0, 200);
+        assert_eq!(
+            raw_http(addr, "GET", "/api/bans/sync", &cf_headers).await.0,
+            200
+        );
+        let cf_json_headers = [
+            ("Authorization", "Bearer test-token"),
+            ("CF-Connecting-IP", "203.0.113.99"),
+            ("CF-Ray", "test-ray"),
+            ("Content-Type", "application/json"),
+        ];
+        assert_eq!(
+            raw_http_with_body(
+                addr,
+                "POST",
+                "/api/bans",
+                &cf_json_headers,
+                r#"{"ip":"203.0.113.1","scope":"public_nodes","reason":"cf test"}"#,
+            )
+            .await
+            .0,
+            200
+        );
+        assert_eq!(
+            raw_http(addr, "DELETE", "/api/bans/203.0.113.1", &cf_headers)
+                .await
+                .0,
+            200
+        );
         server.abort();
     }
 
@@ -2715,6 +2807,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ban_storage_error_response_hides_sqlite_details() {
+        let storage = Storage::open_in_memory().unwrap();
+        let state = AppState::new(
+            storage,
+            Some("test-token".into()),
+            "/nonexistent/web/dist".into(),
+            false,
+            Arc::new(artha_common::ThreatIntelDb::empty()),
+            false,
+        );
+        state
+            .storage
+            .execute_sql_for_test("DROP TABLE network_bans")
+            .unwrap();
+        let router = build_router(Arc::clone(&state));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let (status, _, body) = raw_http_with_body(
+            addr,
+            "POST",
+            "/api/bans",
+            &[
+                ("Authorization", "Bearer test-token"),
+                ("Content-Type", "application/json"),
+            ],
+            r#"{"ip":"203.0.113.1","scope":"all_nodes","reason":"secret"}"#,
+        )
+        .await;
+        assert_eq!(status, 500);
+        assert_eq!(body, r#"{"error":"erro interno de armazenamento"}"#);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn ban_api_create_list_unban_and_sync() {
         use serde_json::Value;
 
@@ -2973,6 +3100,101 @@ mod tests {
                 assert_eq!(delta.version, 1);
             }
         }
+
+        state
+            .create_manual_ban("203.0.113.211", BanScope::AllNodes, None, "scan")
+            .unwrap();
+        let first_private = tokio::time::timeout(std::time::Duration::from_secs(2), priv_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let first_private: HubMessage =
+            serde_json::from_str(first_private.into_text().unwrap().as_str()).unwrap();
+        assert!(
+            matches!(first_private, HubMessage::BanSync(ref delta) if delta.bans.iter().any(|ban| ban.ip == "203.0.113.211"))
+        );
+        state
+            .create_manual_ban("203.0.113.211", BanScope::PublicNodes, None, "scan")
+            .unwrap();
+        let revoke = tokio::time::timeout(std::time::Duration::from_secs(2), priv_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let revoke: HubMessage =
+            serde_json::from_str(revoke.into_text().unwrap().as_str()).unwrap();
+        assert!(
+            matches!(revoke, HubMessage::BanSync(ref delta) if delta.revoked_ips == vec!["203.0.113.211"])
+        );
+
+        let spoofed_report = AgentMessage::LocalBlockReport {
+            device_id: "other-device".into(),
+            ip: "203.0.113.212".into(),
+            duration_secs: 60,
+            reason: "spoof".into(),
+            timestamp: chrono::Utc::now(),
+        };
+        pub_ws
+            .send(TMsg::Text(
+                serde_json::to_string(&spoofed_report).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(state
+            .list_bans(false, None, None)
+            .iter()
+            .all(|ban| ban.ip != "203.0.113.212"));
+        let valid_report = AgentMessage::LocalBlockReport {
+            device_id: "public-pc".into(),
+            ip: "203.0.113.212".into(),
+            duration_secs: 60,
+            reason: "local block".into(),
+            timestamp: chrono::Utc::now(),
+        };
+        pub_ws
+            .send(TMsg::Text(
+                serde_json::to_string(&valid_report).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+        let pushed_report = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let push = pub_ws.next().await.unwrap().unwrap();
+                let push: HubMessage = serde_json::from_str(push.into_text().unwrap().as_str()).unwrap();
+                if matches!(push, HubMessage::BanSync(ref delta) if delta.bans.iter().any(|ban| ban.ip == "203.0.113.212")) {
+                    break;
+                }
+            }
+        }).await;
+        assert!(pushed_report.is_ok());
+
+        let event = state
+            .list_bans(false, None, None)
+            .into_iter()
+            .find(|ban| ban.ip == "203.0.113.212")
+            .unwrap();
+        for _ in 0..257 {
+            let _ = state.ban_tx.send(event.clone());
+        }
+        let lagged_ban = state
+            .create_manual_ban("203.0.113.213", BanScope::PublicNodes, None, "after lag")
+            .unwrap();
+        let recovered = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let message = pub_ws.next().await.unwrap().unwrap();
+                let parsed: HubMessage =
+                    serde_json::from_str(message.into_text().unwrap().as_str()).unwrap();
+                let HubMessage::BanSync(delta) = parsed;
+                if delta.bans.iter().any(|ban| ban.ip == "203.0.113.213") {
+                    break delta;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(recovered.version, lagged_ban.version);
 
         let _ = pub_ws.close(None).await;
         let _ = priv_ws.close(None).await;
