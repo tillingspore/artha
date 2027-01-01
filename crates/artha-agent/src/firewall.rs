@@ -387,35 +387,82 @@ fn is_trusted_executable_meta(is_file: bool, uid: u32, mode: u32) -> bool {
     is_file && uid == 0 && (mode & 0o022) == 0 && (mode & 0o111) != 0
 }
 
-fn resolve_trusted_nft_path(candidates: &[&str]) -> Result<std::path::PathBuf> {
+#[cfg(unix)]
+fn is_trusted_dir_meta(is_dir: bool, uid: u32, mode: u32) -> bool {
+    is_dir && uid == 0 && (mode & 0o022) == 0
+}
+
+#[cfg(unix)]
+fn validate_trusted_ancestors(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if !path.is_absolute() {
+        return false;
+    }
+    for dir in path.ancestors().skip(1) {
+        let Ok(meta) = std::fs::metadata(dir) else {
+            return false;
+        };
+        if !is_trusted_dir_meta(meta.is_dir(), meta.uid(), meta.mode()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn open_trusted_executable(candidates: &[&str]) -> Result<(std::fs::File, std::path::PathBuf)> {
     for candidate in candidates {
         let path = std::path::Path::new(candidate);
-        let Ok(meta) = std::fs::metadata(path) else {
+        if !path.is_absolute() {
+            continue;
+        }
+        #[cfg(unix)]
+        if !validate_trusted_ancestors(path) {
+            continue;
+        }
+        let Ok(canonical) = std::fs::canonicalize(path) else {
+            continue;
+        };
+        #[cfg(unix)]
+        if !validate_trusted_ancestors(&canonical) {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(&canonical) else {
+            continue;
+        };
+        let Ok(meta) = file.metadata() else {
             continue;
         };
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
             if is_trusted_executable_meta(meta.is_file(), meta.uid(), meta.mode()) {
-                return Ok(path.to_path_buf());
+                return Ok((file, canonical));
             }
         }
         #[cfg(not(unix))]
         {
             if meta.is_file() {
-                return Ok(path.to_path_buf());
+                return Ok((file, canonical));
             }
         }
     }
-    bail!("nenhum binário nft confiável (root, não gravável por grupo/outros) encontrado em {candidates:?}")
+    bail!("nenhum binário nft confiável (root, não gravável por grupo/outros, ancestrais protegidos) encontrado em {candidates:?}")
 }
 
 pub struct SystemNftRunner;
 
 impl NftRunner for SystemNftRunner {
     fn run_script(&self, script: &str) -> Result<()> {
-        let nft_path = resolve_trusted_nft_path(TRUSTED_NFT_PATHS)?;
-        let mut cmd = Command::new(&nft_path);
+        let (pinned_file, canonical_path) = open_trusted_executable(TRUSTED_NFT_PATHS)?;
+        #[cfg(target_os = "linux")]
+        let exec_path = {
+            use std::os::fd::AsRawFd;
+            std::path::PathBuf::from(format!("/proc/self/fd/{}", pinned_file.as_raw_fd()))
+        };
+        #[cfg(not(target_os = "linux"))]
+        let exec_path = canonical_path.clone();
+
+        let mut cmd = Command::new(&exec_path);
         cmd.env_clear()
             .arg("-f")
             .arg("-")
@@ -434,7 +481,8 @@ impl NftRunner for SystemNftRunner {
         }
         let mut child = cmd
             .spawn()
-            .with_context(|| format!("falha ao executar {}", nft_path.display()))?;
+            .with_context(|| format!("falha ao executar {}", canonical_path.display()))?;
+        drop(pinned_file);
         let write_result = if let Some(mut stdin) = child.stdin.take() {
             stdin
                 .write_all(script.as_bytes())
@@ -1191,31 +1239,64 @@ mod tests {
         assert!(!is_trusted_executable_meta(false, 0, 0o040_755));
     }
 
+    #[cfg(unix)]
     #[test]
-    fn resolve_trusted_nft_path_rejects_untrusted_or_missing() {
-        assert!(resolve_trusted_nft_path(&["/nonexistent/artha/nft"]).is_err());
+    fn trusted_dir_meta_requires_root_owned_non_writable_directory() {
+        assert!(is_trusted_dir_meta(true, 0, 0o040_755));
+        assert!(!is_trusted_dir_meta(true, 1000, 0o040_755));
+        assert!(!is_trusted_dir_meta(true, 0, 0o040_775));
+        assert!(!is_trusted_dir_meta(true, 0, 0o040_757));
+        assert!(!is_trusted_dir_meta(false, 0, 0o100_755));
+    }
+
+    #[test]
+    fn open_trusted_executable_rejects_untrusted_or_missing() {
+        assert!(open_trusted_executable(&["/nonexistent/artha/nft"]).is_err());
         #[cfg(unix)]
         {
-            let tmp = std::env::temp_dir().join(format!("artha-untrusted-{}", std::process::id()));
-            std::fs::write(&tmp, "#!/bin/sh\n").unwrap();
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let result = resolve_trusted_nft_path(&[tmp.to_str().unwrap()]);
-            let _ = std::fs::remove_file(&tmp);
-            assert!(result.is_err());
+            let dir = std::env::temp_dir().join(format!("artha-nft-test-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            let writable = dir.join("nft-writable");
+            std::fs::write(&writable, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o777)).unwrap();
+            let non_exec = dir.join("nft-non-exec");
+            std::fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+            let res_writable = open_trusted_executable(&[writable.to_str().unwrap()]);
+            let res_non_exec = open_trusted_executable(&[non_exec.to_str().unwrap()]);
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(res_writable.is_err());
+            assert!(res_non_exec.is_err());
         }
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn raise_cap_net_admin_ambient_child_cap_status() {
+        use std::os::fd::AsRawFd;
         use std::os::unix::process::CommandExt;
-        let cat = ["/usr/bin/cat", "/bin/cat"]
-            .into_iter()
-            .find(|p| std::path::Path::new(p).exists())
-            .expect("cat binary");
+
+        let parse_cap = |status: &str, key: &str| -> u64 {
+            let line = status
+                .lines()
+                .find(|l| l.starts_with(key))
+                .unwrap_or_else(|| panic!("missing {key}"));
+            let hex = line.split_whitespace().nth(1).unwrap();
+            u64::from_str_radix(hex, 16).unwrap()
+        };
+
+        let parent_status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let parent_cap_prm = parse_cap(&parent_status, "CapPrm:");
+
+        let (pinned_cat, _) =
+            open_trusted_executable(&["/usr/bin/cat", "/bin/cat"]).expect("trusted cat binary");
+        let exec_path = format!("/proc/self/fd/{}", pinned_cat.as_raw_fd());
         let output = unsafe {
-            Command::new(cat)
+            Command::new(&exec_path)
                 .arg("/proc/self/status")
                 .env_clear()
                 .pre_exec(|| {
@@ -1225,23 +1306,15 @@ mod tests {
                 .output()
                 .unwrap()
         };
+        drop(pinned_cat);
         assert!(output.status.success());
         let status = String::from_utf8(output.stdout).unwrap();
-        let parse_cap = |key: &str| -> u64 {
-            let line = status
-                .lines()
-                .find(|l| l.starts_with(key))
-                .unwrap_or_else(|| panic!("missing {key}"));
-            let hex = line.split_whitespace().nth(1).unwrap();
-            u64::from_str_radix(hex, 16).unwrap()
-        };
-        let cap_prm = parse_cap("CapPrm:");
-        let cap_eff = parse_cap("CapEff:");
-        let cap_amb = parse_cap("CapAmb:");
+        let cap_eff = parse_cap(&status, "CapEff:");
+        let cap_amb = parse_cap(&status, "CapAmb:");
         let admin = 1u64 << CAP_NET_ADMIN_BIT;
         let raw = 1u64 << 13;
         assert_eq!(cap_amb & raw, 0, "must never raise CAP_NET_RAW ambient");
-        if (cap_prm & admin) != 0 {
+        if (parent_cap_prm & admin) != 0 {
             assert_eq!(cap_amb & admin, admin);
             assert_eq!(cap_eff & admin, admin);
         } else {

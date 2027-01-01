@@ -266,6 +266,13 @@ fn collect_resolv_sources() -> Vec<String> {
 fn build_runtime_context(
     cfg: &AgentConfig,
 ) -> (NodeExposure, Vec<String>, Result<AntiLockoutAllowlist>) {
+    build_runtime_context_with_peer(cfg, None)
+}
+
+fn build_runtime_context_with_peer(
+    cfg: &AgentConfig,
+    peer_ip: Option<IpAddr>,
+) -> (NodeExposure, Vec<String>, Result<AntiLockoutAllowlist>) {
     let (local_ip_strings, non_docker_ips, subnets) = collect_network_addresses();
     let local_ips: Vec<IpAddr> = local_ip_strings
         .iter()
@@ -277,7 +284,12 @@ fn build_runtime_context(
         .and_then(|route| parse_proc_route_gateway(&route))
         .and_then(|(_, ip)| ip.parse::<IpAddr>().ok())
         .map(|ip| ip.to_canonical());
-    let hub_ips = extract_hub_host_and_ips(&cfg.hub_url);
+    let mut hub_ips = extract_hub_host_and_ips(&cfg.hub_url);
+    if let Some(ip) = peer_ip {
+        if !hub_ips.contains(&ip) {
+            hub_ips.push(ip);
+        }
+    }
     let exposure = resolve_exposure(cfg.exposure, &non_docker_ips);
     let resolv_sources = collect_resolv_sources();
     let source_refs: Vec<&str> = resolv_sources.iter().map(String::as_str).collect();
@@ -590,13 +602,15 @@ async fn connect_and_stream(
     let reg_json = serde_json::to_string(&AgentMessage::Register(device_info))?;
     write.send(Message::Text(reg_json.into())).await?;
     if enforcer.mode() != EnforcementMode::Passive && (*needs_full_sync || *last_ban_version > 0) {
+        let since_version = if *needs_full_sync {
+            next_recovery_request_at = Some(tokio::time::Instant::now() + RECOVERY_RESYNC_COOLDOWN);
+            0
+        } else {
+            *last_ban_version
+        };
         let request = serde_json::to_string(&AgentMessage::BanSyncRequest {
             device_id: cfg.device_id.clone(),
-            since_version: if *needs_full_sync {
-                0
-            } else {
-                *last_ban_version
-            },
+            since_version,
         })?;
         write.send(Message::Text(request.into())).await?;
     }
@@ -639,6 +653,13 @@ async fn connect_and_stream(
                 write.send(Message::Text(payload.into())).await?;
             }
             _ = ban_ticker.tick(), if enforcer.mode() != EnforcementMode::Passive => {
+                if *needs_full_sync {
+                    let now_instant = tokio::time::Instant::now();
+                    if next_recovery_request_at.is_some_and(|deadline| now_instant < deadline) {
+                        continue;
+                    }
+                    next_recovery_request_at = Some(now_instant + RECOVERY_RESYNC_COOLDOWN);
+                }
                 let request = serde_json::to_string(&AgentMessage::BanSyncRequest {
                     device_id: cfg.device_id.clone(),
                     since_version: if *needs_full_sync {
@@ -676,7 +697,7 @@ async fn connect_and_stream(
                                     };
                                 if context_build_failed {
                                     let (ctx_exposure, ctx_subnets, ctx_allow) =
-                                        build_runtime_context(cfg);
+                                        build_runtime_context_with_peer(cfg, peer_ip);
                                     match ctx_allow {
                                         Ok(allowlist) => {
                                             pending_context =
@@ -1493,7 +1514,7 @@ mod tests {
         .unwrap();
         let cfg = test_agent_cfg(format!("ws://{addr}/ws/agent"), EnforcementMode::Auto);
         let mut last_ban_version = 0;
-        let mut needs_full_sync = false;
+        let mut needs_full_sync = true;
         connect_and_stream(
             &cfg,
             None,
