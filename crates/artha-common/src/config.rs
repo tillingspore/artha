@@ -50,6 +50,8 @@ pub struct AgentFileConfig {
     pub auth: Option<bool>,
     pub exposure: Option<NodeExposure>,
     pub enforcement: Option<EnforcementMode>,
+    #[serde(default)]
+    pub allowlist: Option<Vec<String>>,
     pub tags: Option<Vec<String>>,
 }
 
@@ -103,6 +105,22 @@ mod tests {
         assert!(cfg.agent.exposure.is_none());
         assert_eq!(NodeExposure::default(), NodeExposure::Auto);
         assert_eq!(EnforcementMode::default(), EnforcementMode::Passive);
+    }
+
+    #[test]
+    fn parses_allowlist_and_enforcement_modes() {
+        let manual = ArthaConfig::from_toml_str(
+            "[agent]\nenforcement = \"manual\"\nallowlist = [\"203.0.113.10\", \"10.20.0.0/16\"]",
+        )
+        .unwrap();
+        assert_eq!(manual.agent.enforcement, Some(EnforcementMode::Manual));
+        assert_eq!(
+            manual.agent.allowlist,
+            Some(vec!["203.0.113.10".into(), "10.20.0.0/16".into()])
+        );
+
+        let auto = ArthaConfig::from_toml_str("[agent]\nenforcement = \"auto\"").unwrap();
+        assert_eq!(auto.agent.enforcement, Some(EnforcementMode::Auto));
     }
 
     #[test]

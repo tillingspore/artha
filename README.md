@@ -2,7 +2,7 @@
 
 **Artha** é um sistema de monitoramento de segurança e conexões em tempo real para seus dispositivos, construído com arquitetura **Hub + Agente em Rust** e **Dashboard Web local (React + TypeScript + Vite)**.
 
-O Artha opera em **modo estritamente passivo**: ele observa conexões, processos, fluxos e possíveis tentativas de ataque em tempo real e emite alertas com evidências — sem bloquear tráfego nem interferir em jogos ou aplicativos legítimos.
+O Artha usa **`enforcement = "passive"` como padrão absoluto**: ele observa conexões, processos, fluxos e possíveis tentativas de ataque em tempo real e emite alertas sem bloquear tráfego. Os modos opt-in `manual` e `auto` habilitam a aplicação de bans em uma tabela nftables isolada (`table inet artha`), com allowlist obrigatória anti-lockout.
 
 ---
 
@@ -71,7 +71,27 @@ Para enxergar **fluxos UDP não-conectados** (essencial para jogos P2P) e detect
 ./scripts/grant-caps.sh
 ```
 
+Por padrão esse script concede apenas `cap_net_raw=ep`. Para optar pela
+aplicação de bans, use `./scripts/grant-caps.sh --enforce`; isso concede
+`cap_net_raw,cap_net_admin=ep` e exige configurar `enforcement = "manual"` ou
+`"auto"` no agente. O agente eleva apenas `CAP_NET_ADMIN` como ambient
+capability para o processo filho `nft` (não usa `cap_setpcap` nem altera
+`/usr/bin/nft`). Em uso via `systemd`, você pode conceder as capacidades pela
+unit do serviço com `AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN`.
+Nenhum comando `nft` é executado no modo `passive`.
+
 Depois reinicie `./scripts/start.sh --demo-intel`.
+
+### Limpeza da tabela nftables
+
+O agente remove a tabela `inet artha` ao sair por `SIGINT` ou `SIGTERM`. Se o
+processo terminar por crash ou `SIGKILL`, limpe manualmente:
+
+```bash
+./target/release/artha-agent --flush-firewall
+# ou
+sudo nft delete table inet artha
+```
 
 ---
 
@@ -180,7 +200,7 @@ endereçamento idêntico aparecem no mesmo grupo.
 | --- | --- |
 | `./scripts/start.sh` | Inicia `artha-hub` e `artha-agent` (compila se necessário, aguarda `/api/health`, mostra modo `CAP_NET_RAW` ou padrão). |
 | `./scripts/run-local.sh` | Atalho retrocompatível que delega para `scripts/start.sh`. |
-| `./scripts/grant-caps.sh` | Aplica `cap_net_raw=ep` no `artha-agent` para ativar o Modo Profundo sem rodar como root e sem conceder `cap_net_admin`. |
+| `./scripts/grant-caps.sh` | Por padrão aplica `cap_net_raw=ep`. Com `--enforce`, aplica `cap_net_raw,cap_net_admin=ep` para opt-in de nftables; o agente eleva apenas `CAP_NET_ADMIN` como ambient capability para o filho `nft`. Via systemd use `AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN`. O modo passive continua sendo o padrão. |
 | `./scripts/test.sh` | Roda os testes oficiais (`cargo test --workspace` + Vitest em `web/`). Aceita `--build`, `--live` e `--all`. |
 | `./scripts/test-live.sh` | Dispara cenários seguros de ataque em tempo real (`NewListener`, `SuspiciousProcessNetwork`, `ThreatIntelMatch` e `SuspiciousTls` com `CAP_NET_RAW`). |
 
